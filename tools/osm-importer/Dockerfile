@@ -7,6 +7,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY import_trails.py .
+COPY tests ./tests
 RUN python -c "import import_trails, osmium, psycopg"
 
 ENTRYPOINT ["python", "/app/import_trails.py"]

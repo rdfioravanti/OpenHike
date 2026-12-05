@@ -12,9 +12,11 @@
     "build": "npm run build --workspace=@openhike/shared && npm run build --workspace=@openhike/api && npm run build --workspace=@openhike/web",
     "db:migrate": "npm run db:migrate --workspace=@openhike/api",
     "test": "node --test",
-    "test:integration": "node --test apps/api/test/integration.test.mjs"
+    "test:integration": "node --test apps/api/test/integration.test.mjs",
+    "test:web": "playwright test"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "concurrently": "^9.1.2",
     "typescript": "^5.7.3"
   },

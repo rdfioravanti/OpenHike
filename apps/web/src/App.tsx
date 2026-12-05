@@ -4,6 +4,7 @@ import type {
   PlanSummary,
   PlaceSearchResult,
   RoutePreview,
+  RouteRoadPreference,
   TrailInput,
   TrailSearchFilters,
   TrailSelection,
@@ -23,6 +24,11 @@ import {
   saveUnitSystem,
   type UnitSystem
 } from "./features/settings/units";
+import {
+  getInitialRoadPreference,
+  isRouteRoadPreference,
+  saveRoadPreference
+} from "./features/settings/road-preference";
 
 const TrailMap = lazy(() =>
   import("./features/map/TrailMap").then((module) => ({ default: module.TrailMap }))
@@ -147,6 +153,7 @@ export function App() {
   const [waypoints, setWaypoints] = useState<WaypointInput[]>([]);
   const [selectedTrails, setSelectedTrails] = useState<TrailSelection[]>([]);
   const [route, setRoute] = useState<RoutePreview | null>(null);
+  const [elevationDistanceMeters, setElevationDistanceMeters] = useState<number | null>(null);
   const [routeRequested, setRouteRequested] = useState(false);
   const [routeLoading, setRouteLoading] = useState(false);
   const [routeRequestVersion, setRouteRequestVersion] = useState(0);
@@ -166,9 +173,12 @@ export function App() {
   const [weatherError, setWeatherError] = useState("");
   const [routingStatus, setRoutingStatus] = useState("checking");
   const [unitSystem, setUnitSystem] = useState<UnitSystem>(getInitialUnitSystem);
+  const [roadPreference, setRoadPreference] =
+    useState<RouteRoadPreference>(getInitialRoadPreference);
   const [routeView, setRouteView] = useState<"overview" | "directions">("overview");
   const [printMapImage, setPrintMapImage] = useState<string | null>(null);
   const [drawingTrail, setDrawingTrail] = useState(false);
+  const [loopRouteEnabled, setLoopRouteEnabled] = useState(false);
   const [draftTrailCoordinates, setDraftTrailCoordinates] = useState<Coordinate[]>([]);
   const [trailRevision, setTrailRevision] = useState(0);
   const [trailEditorToken, setTrailEditorToken] = useState("");
@@ -179,12 +189,15 @@ export function App() {
   const [trailAccess, setTrailAccess] = useState<TrailInput["access"]>("public");
   const [trailAccessNotice, setTrailAccessNotice] = useState("");
   const [trailFilters, setTrailFilters] = useState<TrailSearchFilters>({});
-  const [maxHikingDifficulty, setMaxHikingDifficulty] = useState(6);
   const [trailSourceUrl, setTrailSourceUrl] = useState("");
   const [trailLicense, setTrailLicense] = useState("CC-BY-4.0");
   const [trailSaving, setTrailSaving] = useState(false);
-  const mapCaptureRef = useRef<(() => string | null) | null>(null);
-  const routeStops = waypoints.map(({ latitude, longitude }) => ({ latitude, longitude }));
+  const mapCaptureRef = useRef<(() => Promise<string | null>) | null>(null);
+  const plannedStops = waypoints.map(({ latitude, longitude }) => ({ latitude, longitude }));
+  const startingStop = plannedStops[0];
+  const routeStops = loopRouteEnabled && plannedStops.length >= 2 && startingStop
+    ? [...plannedStops, startingStop]
+    : plannedStops;
   const routeStopsKey = routeStops
     .map(({ latitude, longitude }) => `${latitude.toFixed(6)},${longitude.toFixed(6)}`)
     .join(";");
@@ -194,7 +207,7 @@ export function App() {
   );
   const selectedTrailIds = selectedTrails.map((trail) => trail.id);
   const selectedTrailIdsKey = selectedTrailIds.join(",");
-  const routePreferencesKey = `${maxHikingDifficulty}:${selectedTrailIdsKey}`;
+  const routePreferencesKey = `${roadPreference}:${selectedTrailIdsKey}`;
   const loadTrails = useCallback(
     (bounds: [number, number, number, number]) => api.getTrails(bounds, trailFilters),
     [trailFilters]
@@ -210,7 +223,7 @@ export function App() {
     }
   }, []);
 
-  const registerMapCapture = useCallback((capture: (() => string | null) | null) => {
+  const registerMapCapture = useCallback((capture: (() => Promise<string | null>) | null) => {
     mapCaptureRef.current = capture;
   }, []);
 
@@ -230,6 +243,7 @@ export function App() {
         setIsPublic(plan.isPublic);
         setSelectedTrails(plan.selectedTrails);
         setRoute(plan.route);
+        setLoopRouteEnabled(Boolean(plan.route?.isLoop));
         setRouteRequested(Boolean(plan.route));
         setRouteView("overview");
         setWaypoints(plan.waypoints);
@@ -269,9 +283,10 @@ export function App() {
     setRouteLoading(true);
     const timer = window.setTimeout(() => {
       void api.previewRoute(
-        routeStops,
+        plannedStops,
         selectedTrailIds,
-        maxHikingDifficulty,
+        roadPreference,
+        loopRouteEnabled,
         controller.signal
       ).then((result) => {
         setRoute(result);
@@ -289,6 +304,10 @@ export function App() {
       setRouteLoading(false);
     };
   }, [routeRequested, routeRequestVersion, routeStopsKey, routePreferencesKey]);
+
+  useEffect(() => {
+    setElevationDistanceMeters(null);
+  }, [route, routeView]);
 
   useEffect(() => {
     if (weatherPoints.length === 0 || !weatherDate || !weatherTime) {
@@ -326,6 +345,12 @@ export function App() {
   }, [weatherPoints, weatherDate, weatherTime]);
 
   const addWaypoint = useCallback((coordinate: Coordinate, label?: string) => {
+    if (drawingTrail) return;
+    const maximumWaypoints = loopRouteEnabled ? 24 : 25;
+    if (waypoints.length >= maximumWaypoints) {
+      setError(`A route can include up to ${maximumWaypoints} waypoints${loopRouteEnabled ? " in loop mode" : ""}.`);
+      return;
+    }
     setError("");
     setWaypoints((current) => [
       ...current,
@@ -336,7 +361,7 @@ export function App() {
         ...coordinate
       }
     ]);
-  }, []);
+  }, [drawingTrail, loopRouteEnabled, waypoints.length]);
 
   const addPlaceWaypoint = useCallback((place: PlaceSearchResult) => {
     addWaypoint({
@@ -376,6 +401,7 @@ export function App() {
       setIsPublic(plan.isPublic);
       setSelectedTrails(plan.selectedTrails);
       setRoute(plan.route);
+      setLoopRouteEnabled(Boolean(plan.route?.isLoop));
       setRouteRequested(Boolean(plan.route));
       setRouteView("overview");
       setWaypoints(plan.waypoints);
@@ -391,15 +417,25 @@ export function App() {
     saveUnitSystem(value);
   };
 
-  const printRoute = () => {
+  const changeRoadPreference = (value: string) => {
+    if (!isRouteRoadPreference(value)) return;
+    setRoadPreference(value);
+    saveRoadPreference(value);
+  };
+
+  const printRoute = async () => {
     setError("");
-    const image = mapCaptureRef.current?.();
-    if (!image) {
-      setError((current) => current ||
-        "The map is not ready to print yet. Wait for it to finish loading and try again.");
-      return;
+    try {
+      const image = await mapCaptureRef.current?.();
+      if (!image) {
+        setError((current) => current ||
+          "The map is not ready to print yet. Wait for it to finish loading and try again.");
+        return;
+      }
+      setPrintMapImage(image);
+    } catch {
+      setError("The route map could not be prepared for printing. Try again.");
     }
-    setPrintMapImage(image);
   };
 
   const savePlan = async () => {
@@ -442,6 +478,7 @@ export function App() {
     setActivePlanId(null);
     setPlanName("Untitled hike");
     setIsPublic(false);
+    setLoopRouteEnabled(false);
     setSelectedTrails([]);
     setRoute(null);
     setRouteRequested(false);
@@ -504,7 +541,7 @@ export function App() {
     <main className="app-shell">
       <header className="topbar">
         <a className="brand" href="/" aria-label="OpenHike home">
-          <span className="brand-mark">O</span>
+          <img className="brand-mark" src="/favicon.svg" alt="" />
           <span>Open<span>Hike</span></span>
         </a>
         <div className="topbar-meta">
@@ -530,7 +567,7 @@ export function App() {
 
           <p className="intro">
             {drawingTrail
-              ? "Click the map to draw the trail line. Add at least two points."
+              ? "Trail-data mode: click the map to add visible trail points. Route planning is paused."
               : "Click the map to add a waypoint. Drag pins to adjust them."}
           </p>
 
@@ -552,76 +589,6 @@ export function App() {
             <option value="imperial">US customary (°F, mi, ft)</option>
             <option value="metric">Metric (°C, km, m)</option>
           </select>
-
-          <section className="trail-editor-section">
-            <div className="section-title">
-              <h2>Trail editor</h2>
-              <span className="count-pill">{draftTrailCoordinates.length} pts</span>
-            </div>
-            {!drawingTrail ? (
-              <button
-                className="secondary-button trail-draw-button"
-                onClick={() => {
-                  setDraftTrailCoordinates([]);
-                  setDrawingTrail(true);
-                  setError("");
-                }}
-              >
-                Draw a trail on the map
-              </button>
-            ) : (
-              <div className="trail-editor-form">
-                <p className="muted-copy">Click the map to add line points, then enter trail details.</p>
-                <p className="route-attribution">Only publish trail geometry and metadata you have permission to share.</p>
-                <label className="field-label" htmlFor="trail-name">Trail name</label>
-                <input id="trail-name" className="text-input" value={trailName} maxLength={160} onChange={(event) => setTrailName(event.target.value)} />
-                <label className="field-label" htmlFor="trail-description">Description</label>
-                <textarea id="trail-description" className="text-input trail-description" value={trailDescription} maxLength={4000} onChange={(event) => setTrailDescription(event.target.value)} />
-                <div className="trail-form-grid">
-                  <label>
-                    <span className="field-label">Difficulty</span>
-                    <select className="text-input" value={trailDifficulty} onChange={(event) => setTrailDifficulty(event.target.value as NonNullable<TrailInput["difficulty"]>)}>
-                      <option value="unknown">Not rated</option>
-                      <option value="easy">Easy</option>
-                      <option value="moderate">Moderate</option>
-                      <option value="hard">Hard</option>
-                    </select>
-                  </label>
-                  <label>
-                    <span className="field-label">Access</span>
-                    <select className="text-input" value={trailAccess} onChange={(event) => setTrailAccess(event.target.value as TrailInput["access"])}>
-                      <option value="public">Public</option>
-                      <option value="permit_required">Permit required</option>
-                      <option value="private">Private</option>
-                      <option value="unknown">Unknown</option>
-                    </select>
-                  </label>
-                </div>
-                <label className="field-label" htmlFor="trail-surface">Surface</label>
-                <input id="trail-surface" className="text-input" value={trailSurface} maxLength={80} placeholder="Dirt, gravel, rock…" onChange={(event) => setTrailSurface(event.target.value)} />
-                <label className="field-label" htmlFor="trail-access-notice">Access or closure notes</label>
-                <textarea id="trail-access-notice" className="text-input trail-description" value={trailAccessNotice} maxLength={500} placeholder="Permit details, seasonal access, or source notes" onChange={(event) => setTrailAccessNotice(event.target.value)} />
-                <label className="field-label" htmlFor="trail-source-url">Source or reference URL</label>
-                <input id="trail-source-url" className="text-input" type="url" value={trailSourceUrl} onChange={(event) => setTrailSourceUrl(event.target.value)} />
-                <label className="field-label" htmlFor="trail-license">Trail data license</label>
-                <select id="trail-license" className="text-input" value={trailLicense} onChange={(event) => setTrailLicense(event.target.value)}>
-                  <option value="CC-BY-4.0">CC BY 4.0</option>
-                  <option value="CC0-1.0">CC0 1.0</option>
-                  <option value="ODbL-1.0">ODbL 1.0</option>
-                </select>
-                <label className="field-label" htmlFor="trail-editor-token">Editor token (not saved)</label>
-                <input id="trail-editor-token" className="text-input" type="password" autoComplete="off" value={trailEditorToken} onChange={(event) => setTrailEditorToken(event.target.value)} />
-                <button className="primary-button trail-save-button" onClick={() => void saveTrail()} disabled={trailSaving || !trailName.trim() || draftTrailCoordinates.length < 2}>
-                  {trailSaving ? "Saving trail…" : "Save trail"}
-                </button>
-                <button className="text-button" onClick={() => {
-                  setDrawingTrail(false);
-                  setDraftTrailCoordinates([]);
-                  setError("");
-                }}>Cancel drawing</button>
-              </div>
-            )}
-          </section>
 
           <section className="trail-search-section">
             <div className="section-title"><h2>Find trails</h2></div>
@@ -715,14 +682,15 @@ export function App() {
                         aria-label={`Waypoint ${index + 1} name`}
                         value={waypoint.label}
                         maxLength={120}
+                        disabled={drawingTrail}
                         onChange={(event) => updateWaypoint(waypoint.id, { label: event.target.value })}
                       />
                       <span>{waypoint.latitude.toFixed(4)}, {waypoint.longitude.toFixed(4)}</span>
                     </div>
                     <div className="waypoint-actions">
-                      <button onClick={() => moveWaypointOrder(index, -1)} disabled={index === 0} aria-label="Move waypoint up">↑</button>
-                      <button onClick={() => moveWaypointOrder(index, 1)} disabled={index === waypoints.length - 1} aria-label="Move waypoint down">↓</button>
-                      <button onClick={() => setWaypoints((current) => current.filter((item) => item.id !== waypoint.id))} aria-label="Remove waypoint">×</button>
+                      <button onClick={() => moveWaypointOrder(index, -1)} disabled={drawingTrail || index === 0} aria-label="Move waypoint up">↑</button>
+                      <button onClick={() => moveWaypointOrder(index, 1)} disabled={drawingTrail || index === waypoints.length - 1} aria-label="Move waypoint down">↓</button>
+                      <button onClick={() => setWaypoints((current) => current.filter((item) => item.id !== waypoint.id))} disabled={drawingTrail} aria-label="Remove waypoint">×</button>
                     </div>
                   </li>
                 ))}
@@ -733,19 +701,37 @@ export function App() {
           <section className="route-section">
             <div className="section-title">
               <h2>Hiking route</h2>
-              {routeLoading && <span className="route-loading-label">Updating…</span>}
+              {routeLoading && <span className="route-loading-label">Calculating route…</span>}
             </div>
-            <button
-              className="secondary-button route-action"
-              onClick={() => {
-                setRouteRequested(true);
-                setRouteError("");
-                setRouteRequestVersion((version) => version + 1);
-              }}
-              disabled={routeStops.length < 2 || routeLoading || routingStatus !== "ready"}
-            >
-              {routeLoading ? "Calculating…" : routeError ? "Try again" : route ? "Recalculate route" : "Generate hiking route"}
-            </button>
+            <label className="loop-route-option">
+              <input
+                type="checkbox"
+                checked={loopRouteEnabled}
+                disabled={drawingTrail || (!loopRouteEnabled && waypoints.length > 24)}
+                onChange={(event) => setLoopRouteEnabled(event.target.checked)}
+              />
+              <span>
+                <strong>Return to the starting point</strong>
+                <small>Route from your last waypoint back to the first using the selected road preference.</small>
+              </span>
+            </label>
+            {(!routeRequested || routeError) && (
+              <button
+                className="secondary-button route-action"
+                onClick={() => {
+                  setRouteRequested(true);
+                  setRouteError("");
+                  setRouteRequestVersion((version) => version + 1);
+                }}
+                disabled={routeStops.length < 2 || routeStops.length > 25 || routeLoading || routingStatus !== "ready" || drawingTrail}
+              >
+                {routeError ? "Try again" : "Generate hiking route"}
+              </button>
+            )}
+            {drawingTrail && <p className="muted-copy" role="status">Route planning is paused while you draw trail data.</p>}
+            {loopRouteEnabled && waypoints.length > 24 && (
+              <p className="route-error" role="status">Loop routes support up to 24 planned waypoints.</p>
+            )}
             {routeError && <p className="route-error" role="alert">{routeError}</p>}
             {routingStatus === "starting" && (
               <p className="muted-copy" role="status">The routing service is building its map data. Route generation will be available when it is ready.</p>
@@ -757,21 +743,23 @@ export function App() {
               <p className="route-error" role="status">The routing service status could not be reached.</p>
             )}
             <p className="route-attribution">With self-hosted Valhalla, route coordinates stay on your server.</p>
-            <label className="field-label route-difficulty-label" htmlFor="route-difficulty">
-              Router difficulty limit: {maxHikingDifficulty} / 6
+            <label className="field-label route-preference-label" htmlFor="route-road-preference">
+              Roads allowed
             </label>
-            <input
-              id="route-difficulty"
-              className="difficulty-slider"
-              type="range"
-              min={0}
-              max={6}
-              step={1}
-              value={maxHikingDifficulty}
-              onChange={(event) => setMaxHikingDifficulty(Number(event.target.value))}
-            />
+            <select
+              id="route-road-preference"
+              className="text-input"
+              value={roadPreference}
+              disabled={drawingTrail}
+              onChange={(event) => changeRoadPreference(event.target.value)}
+            >
+              <option value="paths">Trails and pedestrian paths only</option>
+              <option value="local_roads">Also allow local roads (avoid highways)</option>
+              <option value="highways">Allow highways</option>
+            </select>
             <p className="route-attribution">
-              Lower limits favor easier mapped paths. Routing uses the pedestrian network; selected trails are not hard constraints.
+              Path mode uses mapped trails, tracks, and pedestrian paths only; if they do not connect, try local roads.
+              Local-road mode excludes primary, trunk, and motorway classes. Filters use OpenStreetMap tags and cannot guarantee safe access.
             </p>
             {route && (
               <div className="route-output">
@@ -823,6 +811,9 @@ export function App() {
                     Print route
                   </button>
                 </div>
+                {route.warnings.map((warning) => (
+                  <p className="route-warning" role="status" key={warning}>{warning}</p>
+                ))}
                 <div
                   className="route-view-panel"
                   id="route-view-panel"
@@ -839,17 +830,18 @@ export function App() {
                   <div><strong>{formatDuration(route.durationSeconds)}</strong><span>Estimated time</span></div>
                   <div><strong>{effortIndex(route) === null ? "—" : `${effortIndex(route)} / 5`}</strong><span>Effort estimate</span></div>
                 </div>
-                <ElevationChart samples={route.elevationProfile} unitSystem={unitSystem} />
-                {route.warnings.map((warning) => (
-                  <p className="route-warning" role="status" key={warning}>{warning}</p>
-                ))}
+                <ElevationChart
+                  samples={route.elevationProfile}
+                  unitSystem={unitSystem}
+                  onActiveDistanceChange={setElevationDistanceMeters}
+                />
                 {route.trailCoveragePercent !== null && (
                   <p className="route-attribution">
                     {route.trailCoveragePercent}% of sampled route points are within {formatShortDistance(30, unitSystem)} of your selected trails.
                   </p>
                 )}
                 <p className="route-attribution">
-                  Route network: {route.provider}. Effort uses distance (55%) and ascent (45%); it is an early estimate, not an official difficulty grade.
+                  Route network: {route.provider}. Effort uses distance (55%) and ascent (45%); it does not account for terrain or trail technical difficulty and is not an official difficulty grade.
                   {route.elevationProfile.length === 0 && " Elevation data is not available for this map dataset."}
                 </p>
                     </>
@@ -963,7 +955,7 @@ export function App() {
             </label>
           </div>
 
-          <button className="primary-button" onClick={() => void savePlan()} disabled={!planName.trim() || routeLoading}>
+          <button className="primary-button" onClick={() => void savePlan()} disabled={!planName.trim() || routeLoading || drawingTrail}>
             Save plan
           </button>
           {isPublic && activePlanId && (
@@ -996,6 +988,79 @@ export function App() {
 
           <HikeLogbook unitSystem={unitSystem} />
 
+          <section className="trail-editor-section">
+            <div className="section-title">
+              <h2>Contribute trail data</h2>
+              <span className="count-pill">{draftTrailCoordinates.length} points</span>
+            </div>
+            <p className="muted-copy">
+              Add missing trail geometry to the shared trail catalog. This is separate from your personal route waypoints and requires an editor token.
+            </p>
+            {!drawingTrail ? (
+              <button
+                className="secondary-button trail-draw-button"
+                onClick={() => {
+                  setDraftTrailCoordinates([]);
+                  setDrawingTrail(true);
+                  setError("");
+                }}
+              >
+                Start drawing a shared trail
+              </button>
+            ) : (
+              <div className="trail-editor-form">
+                <p className="muted-copy">Click the map to add visible trail points. These points will not become route waypoints.</p>
+                <p className="route-attribution">Only publish trail geometry and metadata you have permission to share.</p>
+                <label className="field-label" htmlFor="trail-name">Trail name</label>
+                <input id="trail-name" className="text-input" value={trailName} maxLength={160} onChange={(event) => setTrailName(event.target.value)} />
+                <label className="field-label" htmlFor="trail-description">Description</label>
+                <textarea id="trail-description" className="text-input trail-description" value={trailDescription} maxLength={4000} onChange={(event) => setTrailDescription(event.target.value)} />
+                <div className="trail-form-grid">
+                  <label>
+                    <span className="field-label">Difficulty</span>
+                    <select className="text-input" value={trailDifficulty} onChange={(event) => setTrailDifficulty(event.target.value as NonNullable<TrailInput["difficulty"]>)}>
+                      <option value="unknown">Not rated</option>
+                      <option value="easy">Easy</option>
+                      <option value="moderate">Moderate</option>
+                      <option value="hard">Hard</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span className="field-label">Access</span>
+                    <select className="text-input" value={trailAccess} onChange={(event) => setTrailAccess(event.target.value as TrailInput["access"])}>
+                      <option value="public">Public</option>
+                      <option value="permit_required">Permit required</option>
+                      <option value="private">Private</option>
+                      <option value="unknown">Unknown</option>
+                    </select>
+                  </label>
+                </div>
+                <label className="field-label" htmlFor="trail-surface">Surface</label>
+                <input id="trail-surface" className="text-input" value={trailSurface} maxLength={80} placeholder="Dirt, gravel, rock…" onChange={(event) => setTrailSurface(event.target.value)} />
+                <label className="field-label" htmlFor="trail-access-notice">Access or closure notes</label>
+                <textarea id="trail-access-notice" className="text-input trail-description" value={trailAccessNotice} maxLength={500} placeholder="Permit details, seasonal access, or source notes" onChange={(event) => setTrailAccessNotice(event.target.value)} />
+                <label className="field-label" htmlFor="trail-source-url">Source or reference URL</label>
+                <input id="trail-source-url" className="text-input" type="url" value={trailSourceUrl} onChange={(event) => setTrailSourceUrl(event.target.value)} />
+                <label className="field-label" htmlFor="trail-license">Trail data license</label>
+                <select id="trail-license" className="text-input" value={trailLicense} onChange={(event) => setTrailLicense(event.target.value)}>
+                  <option value="CC-BY-4.0">CC BY 4.0</option>
+                  <option value="CC0-1.0">CC0 1.0</option>
+                  <option value="ODbL-1.0">ODbL 1.0</option>
+                </select>
+                <label className="field-label" htmlFor="trail-editor-token">Editor token (not saved)</label>
+                <input id="trail-editor-token" className="text-input" type="password" autoComplete="off" value={trailEditorToken} onChange={(event) => setTrailEditorToken(event.target.value)} />
+                <button className="primary-button trail-save-button" onClick={() => void saveTrail()} disabled={trailSaving || !trailName.trim() || draftTrailCoordinates.length < 2}>
+                  {trailSaving ? "Saving trail…" : "Save trail"}
+                </button>
+                <button className="text-button" onClick={() => {
+                  setDrawingTrail(false);
+                  setDraftTrailCoordinates([]);
+                  setError("");
+                }}>Cancel trail drawing</button>
+              </div>
+            )}
+          </section>
+
           {error && <p className="error-message" role="alert">{error}</p>}
           <p className="planner-footnote">Route and weather values are estimates. Check official land-manager notices and local forecasts before hiking.</p>
         </aside>
@@ -1004,9 +1069,11 @@ export function App() {
           <div className="map-hint"><span className="hint-pin">{drawingTrail ? "•" : "+"}</span> {drawingTrail ? "Click to trace trail points" : "Click map to add a waypoint"}</div>
           <Suspense fallback={<div className="map-loading">Loading map…</div>}>
             <TrailMap
+              unitSystem={unitSystem}
               waypoints={waypoints}
               selectedTrails={selectedTrails}
               route={route}
+              elevationDistanceMeters={elevationDistanceMeters}
               drawingTrail={drawingTrail}
               draftTrailCoordinates={draftTrailCoordinates}
               trailRevision={trailRevision}
@@ -1020,37 +1087,72 @@ export function App() {
               onMapCaptureReady={registerMapCapture}
             />
           </Suspense>
-          <div className="map-legend"><span className="trail-legend-line" /> Trails <span className="route-legend-line" /> Route</div>
+          <div className="map-legend">
+            <span className="trail-legend-line" /> Trails <span className="route-legend-line" /> Route
+            {elevationDistanceMeters !== null && (
+              <><span className="elevation-legend-marker" /> Profile point</>
+            )}
+          </div>
         </section>
       </div>
       {route && printMapImage && (
         <section className="print-route-sheet" aria-labelledby="print-route-title">
-          <div className="print-route-map">
-            <img
-              src={printMapImage}
-              alt={`Map showing the planned route for ${planName}`}
-              onLoad={() => window.print()}
-              onError={() => setError("The route map image could not be prepared for printing.")}
-            />
-          </div>
-          <div className="print-route-content">
-            <p className="eyebrow">OPENHIKE · ROUTE PLAN</p>
-            <h1 id="print-route-title">{planName}</h1>
-            <p className="print-route-summary">
-              {formatDistance(route.distanceMeters, unitSystem)} · {formatDuration(route.durationSeconds)} ·
-              {" "}ascent {route.ascentMeters === null ? "—" : formatElevation(route.ascentMeters, unitSystem)} ·
-              {" "}descent {route.descentMeters === null ? "—" : formatElevation(route.descentMeters, unitSystem)}
-            </p>
-            <h2>Waypoints</h2>
-            <ol className="print-route-waypoints">
-              {waypoints.map((waypoint, index) => (
-                <li key={waypoint.id}>
-                  <strong>{waypoint.label || `Waypoint ${index + 1}`}</strong>
-                  <span>{waypoint.latitude.toFixed(5)}, {waypoint.longitude.toFixed(5)}</span>
-                </li>
+          <div className="print-route-overview">
+            <div className="print-route-map">
+              <img
+                src={printMapImage}
+                alt={`Map showing the planned route and numbered waypoints for ${planName}`}
+                onLoad={() => window.print()}
+                onError={() => setError("The route map image could not be prepared for printing.")}
+              />
+            </div>
+            <div className="print-route-content">
+              <p className="eyebrow">OPENHIKE · ROUTE PLAN</p>
+              <h1 id="print-route-title">{planName}</h1>
+              <p className="print-route-summary">
+                {formatDistance(route.distanceMeters, unitSystem)} · {formatDuration(route.durationSeconds)} ·
+                {" "}ascent {route.ascentMeters === null ? "—" : formatElevation(route.ascentMeters, unitSystem)} ·
+                {" "}descent {route.descentMeters === null ? "—" : formatElevation(route.descentMeters, unitSystem)}
+                {loopRouteEnabled && " · Loop route"}
+              </p>
+              {route.warnings.map((warning) => (
+                <p className="print-route-note" key={warning}>{warning}</p>
               ))}
-            </ol>
-            <h2>Directions</h2>
+              <h2>Waypoints</h2>
+              <ol className="print-route-waypoints">
+                {waypoints.map((waypoint, index) => (
+                  <li key={waypoint.id}>
+                    <strong>{waypoint.label || `Waypoint ${index + 1}`}</strong>
+                    <span>{waypoint.latitude.toFixed(5)}, {waypoint.longitude.toFixed(5)}</span>
+                  </li>
+                ))}
+              </ol>
+              {weatherReports.length > 0 && (
+                <>
+                  <h2>Forecast</h2>
+                  <ul className="print-route-weather">
+                    {weatherReports.map(({ label, report }) => (
+                      <li key={`${label}-${report.latitude}-${report.longitude}`}>
+                        {label}: {formatTemperature(report.temperatureCelsius, unitSystem)}, rain chance{" "}
+                        {report.precipitationProbabilityPercent ?? "—"}%, wind{" "}
+                        {formatWindSpeed(report.windSpeedKph, unitSystem)}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              <p className="print-route-note">
+                Route, weather, and access details are estimates and may be incomplete. Confirm current conditions,
+                closures, and permits with official land managers before hiking.
+              </p>
+            </div>
+          </div>
+          <section className="print-route-directions" aria-label="Route directions">
+            <h2>Directions · {planName}</h2>
+            <p className="print-route-summary">
+              {formatDistance(route.distanceMeters, unitSystem)} · {formatDuration(route.durationSeconds)}
+              {loopRouteEnabled && " · Loop route"}
+            </p>
             {route.instructions.length ? (
               <ol className="print-route-instructions">
                 {route.instructions.map((step, index) => (
@@ -1066,25 +1168,7 @@ export function App() {
             ) : (
               <p>Turn-by-turn directions are not available for this route.</p>
             )}
-            {weatherReports.length > 0 && (
-              <>
-                <h2>Forecast</h2>
-                <ul className="print-route-weather">
-                  {weatherReports.map(({ label, report }) => (
-                    <li key={`${label}-${report.latitude}-${report.longitude}`}>
-                      {label}: {formatTemperature(report.temperatureCelsius, unitSystem)}, rain chance{" "}
-                      {report.precipitationProbabilityPercent ?? "—"}%, wind{" "}
-                      {formatWindSpeed(report.windSpeedKph, unitSystem)}
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
-            <p className="print-route-note">
-              Route, weather, and access details are estimates and may be incomplete. Confirm current conditions,
-              closures, and permits with official land managers before hiking.
-            </p>
-          </div>
+          </section>
         </section>
       )}
     </main>

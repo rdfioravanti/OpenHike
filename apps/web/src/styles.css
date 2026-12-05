@@ -30,7 +30,7 @@ button { cursor: pointer; }
 }
 .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--dark-green); font-size: 19px; font-weight: 800; letter-spacing: -0.7px; }
 .brand > span:last-child > span { color: var(--green); }
-.brand-mark { width: 31px; height: 31px; display: grid; place-items: center; border-radius: 10px 10px 10px 3px; background: var(--green); color: #fff; font-size: 17px; }
+.brand-mark { width: 31px; height: 31px; flex: 0 0 31px; display: block; }
 .topbar-meta { color: #65736b; display: flex; gap: 8px; align-items: center; font-size: 12px; }
 .status-dot { width: 7px; height: 7px; background: #48a979; border-radius: 100%; }
 .status-dot-error { background: #c34f38; }
@@ -71,10 +71,18 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
 .route-stat-grid span { color: #7d8981; font-size: 10px; }
 .route-attribution { margin: 8px 0 0; color: #89938d; font-size: 10px; line-height: 1.5; }
 .elevation-figure { margin: 11px 0 0; padding: 8px; border: 1px solid #e8eee9; border-radius: 8px; }
-.elevation-figure svg { width: 100%; height: auto; overflow: visible; }
+.elevation-figure svg { width: 100%; height: auto; overflow: visible; cursor: crosshair; }
+.elevation-figure svg:focus-visible { outline: 2px solid #287b59; outline-offset: 3px; }
 .elevation-area { fill: #e5f1e9; stroke: none; }
 .elevation-line { fill: none; stroke: #187653; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.elevation-cursor { stroke: #7a8a80; stroke-width: 1; stroke-dasharray: 2 2; }
+.elevation-cursor-point { fill: #e69548; stroke: #fff; stroke-width: 1.5; }
 .elevation-figure figcaption { display: flex; justify-content: space-between; color: #79857d; font-size: 9px; }
+.elevation-readout-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 5px; }
+.elevation-hover-readout { display: block; min-height: 15px; flex: 1; margin: 0; color: #536158; font-size: 10px; font-weight: 700; }
+.elevation-unpin-button { flex: none; padding: 3px 7px; border: 1px solid var(--border); border-radius: 5px; background: transparent; color: var(--muted); font-size: 10px; font-weight: 600; }
+.elevation-unpin-button:hover { border-color: var(--green); color: var(--green); }
+.elevation-unpin-button:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
 .weather-section > .field-label { margin-top: 10px; }
 .weather-card { display: flex; flex-direction: column; gap: 6px; margin-top: 9px; padding: 11px; border: 1px solid #e8eee9; border-radius: 8px; background: linear-gradient(135deg, #f8fbf8, #eef5f1); }
 .weather-card strong { color: #244536; font-size: 13px; }
@@ -139,6 +147,12 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
 .logbook-detail { margin-top: 8px; padding: 9px; border: 1px solid var(--border); border-radius: 8px; font-size: 10px; }
 .logbook-detail p { margin: 6px 0 0; color: var(--muted); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .route-warning { margin: 8px 0 0; padding: 8px; border-radius: 7px; background: #fff6dd; color: #76550d; font-size: 10px; line-height: 1.45; }
+.loop-route-option { display: flex; align-items: flex-start; gap: 9px; margin: 10px 0; padding: 10px; border: 1px solid #dfe5df; border-radius: 8px; background: #fff; cursor: pointer; }
+.loop-route-option input { margin-top: 2px; accent-color: var(--green); }
+.loop-route-option span { display: flex; flex-direction: column; gap: 3px; }
+.loop-route-option strong { color: #35443b; font-size: 11px; }
+.loop-route-option small { color: #536158; font-size: 10px; line-height: 1.4; }
+.loop-route-option:has(input:disabled) { cursor: not-allowed; }
 .route-output { margin-top: 12px; }
 .route-output-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .route-view-tabs { display: flex; gap: 3px; padding: 3px; border-radius: 8px; background: #f0f4f0; }
@@ -157,8 +171,7 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
 .print-route-sheet { display: none; }
 .access-warning { color: #a3412d !important; font-weight: 700; }
 .trail-access-notice { color: #76550d !important; }
-.route-difficulty-label { margin-top: 12px; }
-.difficulty-slider { width: 100%; accent-color: var(--green); }
+.route-preference-label { margin-top: 12px; }
 .muted-copy { margin: 12px 0 0; color: #89938d; font-size: 12px; line-height: 1.5; }
 .saved-list li + li { border-top: 1px solid #f0f2ef; }
 .saved-plan { width: 100%; display: flex; align-items: center; gap: 8px; padding: 11px 1px; border: 0; background: transparent; text-align: left; }
@@ -182,7 +195,7 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
 .map-search-result small { color: #87928a; font-size: 9px; }
 .map-search-selected { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 5px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: #fff; color: #536158; font-size: 10px; box-shadow: 0 3px 12px #20382b18; }
 .map-search-selected .secondary-button { width: auto; height: 30px; margin: 0; padding: 0 9px; white-space: nowrap; }
-.map-basemap-control { position: absolute; top: 78px; right: 10px; z-index: 2; width: 138px; }
+.map-basemap-control { position: absolute; top: 10px; right: 52px; z-index: 2; width: 138px; }
 .map-basemap-control .text-input { height: 34px; background: #fff; box-shadow: 0 2px 8px #20382b18; }
 .map-hint { position: absolute; bottom: 62px; left: 16px; z-index: 1; display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 1px solid #e8ece8; border-radius: 8px; background: #fff; box-shadow: 0 3px 12px #20382b12; color: #56645a; font-size: 12px; pointer-events: none; }
 .weather-cards { display: grid; gap: 8px; }
@@ -191,8 +204,8 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
 .map-legend span { width: 17px; height: 3px; border-radius: 2px; }
 .trail-legend-line { background: #16805d; }
 .route-legend-line { margin-left: 5px; background: #285bc7; }
-.waypoint-marker { width: 26px; height: 26px; display: grid; place-items: center; border: 2px solid #fff; border-radius: 50% 50% 50% 5px; background: var(--green); box-shadow: 0 2px 6px #0004; color: #fff; font-size: 10px; font-weight: 700; transform: rotate(-45deg); cursor: grab; }
-.waypoint-marker span { transform: rotate(45deg); }
+.map-legend .elevation-legend-marker { width: 9px; height: 9px; margin-left: 5px; border: 1px solid #fff; border-radius: 50%; background: #e69548; }
+.waypoint-marker { width: 26px; height: 26px; display: grid; place-items: center; border: 2px solid #fff; border-radius: 50%; background: var(--green); box-shadow: 0 2px 6px #0004; color: #fff; font-size: 10px; font-weight: 700; cursor: grab; }
 .maplibregl-ctrl-group { border-radius: 8px !important; overflow: hidden; box-shadow: 0 2px 8px #20382b18 !important; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; clip-path: inset(50%); }
 
@@ -208,6 +221,10 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
   .planner-panel { padding: 20px 17px; }
 }
 
+@media (max-width: 580px) {
+  .map-basemap-control { top: 110px; right: 10px; }
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
@@ -220,21 +237,23 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
   }
 
   body { color: #e5eee7; background: #111713; }
-  .topbar, .planner-panel, .icon-button, .text-input, .secondary-button,
+  .topbar, .planner-panel, .icon-button, .text-input, .secondary-button, .loop-route-option,
   .map-hint, .map-legend, .map-search-selected { background: #19221c; color: #e5eee7; }
   .topbar, .planner-panel, .icon-button, .text-input, .secondary-button,
-  .map-hint, .map-legend, .route-stat-grid > div, .elevation-figure,
+  .map-hint, .map-legend, .route-stat-grid > div, .elevation-figure, .loop-route-option,
   .weather-card, .selected-trail-list li, .waypoint-row, .empty-waypoints,
   .map-search-selected, .map-search-results {
     border-color: #334138;
   }
   .brand { color: #dcece2; }
   .topbar-meta, .field-label, .route-loading-label, .route-stat-grid span,
-  .route-attribution, .elevation-figure figcaption, .weather-card span,
+  .route-attribution, .elevation-figure figcaption, .elevation-hover-readout, .weather-card span,
   .weather-card small, .selected-trail-list small, .waypoint-fields span,
   .waypoint-actions button, .muted-copy, .planner-footnote, .map-loading {
     color: #a4b0a7;
   }
+  .loop-route-option strong { color: #dcece2; }
+  .loop-route-option small { color: #c1ccc4; }
   .icon-button:hover, .secondary-button:hover { background: #25342a; }
   .status-dot-error { background: #ff9a83; }
   .text-input { border-color: #3a4b40; color: #e5eee7; }
@@ -297,13 +316,17 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
   .app-shell { display: block; height: auto; min-height: 0; }
   .topbar, .workspace { display: none !important; }
   .print-route-sheet {
+    display: block;
+    color: #17241d;
+    font-size: 10pt;
+  }
+  .print-route-overview {
     display: grid;
     grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr);
     gap: 8mm;
     align-items: start;
-    color: #17241d;
-    font-size: 10pt;
   }
+  .print-route-map { break-inside: avoid; page-break-inside: avoid; }
   .print-route-map img {
     display: block;
     width: 100%;
@@ -313,11 +336,18 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
   }
   .print-route-content h1 { margin: 0 0 3mm; font-size: 20pt; }
   .print-route-content h2 { margin: 5mm 0 1mm; font-size: 12pt; }
+  .print-route-content h2, .print-route-directions h2 { break-after: avoid; page-break-after: avoid; }
   .print-route-content p { line-height: 1.4; }
   .print-route-summary { font-weight: 700; }
+  .print-route-directions { break-before: page; page-break-before: always; }
+  .print-route-directions h2 { margin: 0 0 3mm; font-size: 16pt; }
   .print-route-waypoints li, .print-route-instructions li, .print-route-weather li {
     margin: 0 0 2mm;
     line-height: 1.35;
+  }
+  .print-route-waypoints li, .print-route-instructions li, .print-route-weather li {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .print-route-waypoints span { display: block; color: #536158; font-size: 9pt; }
   .print-route-instructions small { display: block; color: #536158; font-size: 9pt; }

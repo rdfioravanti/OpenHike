@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { after, before, test } from "node:test";
+import { after, afterEach, before, test } from "node:test";
 import "dotenv/config";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import pg from "pg";
@@ -27,10 +27,36 @@ let providerServer;
 let providerBaseUrl;
 let apiOutput = "";
 let valhallaRouteVerified = false;
+let valhallaLoopRouteVerified = false;
+let valhallaTraceVerified = false;
+let valhallaRestrictedRouteVerified = false;
 let valhallaHeightVerified = false;
 let lastValhallaDifficulty = null;
+let lastValhallaRouteExclusions = [];
+let valhallaTraceCalls = 0;
+let valhallaMockRoadClass = "trunk";
+let valhallaMockRoadUse = "road";
+let valhallaMockRoadDetourAvailable = true;
+let valhallaMockRouteError = null;
+let valhallaMockRouteDelayMs = 0;
+let valhallaMockMalformedRouteResponse = false;
+let geocodingMockResponseMode = "normal";
+let weatherMockResponseMode = "normal";
+let oidcDiscoveryMockResponseMode = "normal";
 let signingKey;
 let signingJwk;
+
+afterEach(() => {
+  valhallaMockRoadClass = "trunk";
+  valhallaMockRoadUse = "road";
+  valhallaMockRoadDetourAvailable = true;
+  valhallaMockRouteError = null;
+  valhallaMockRouteDelayMs = 0;
+  valhallaMockMalformedRouteResponse = false;
+  geocodingMockResponseMode = "normal";
+  weatherMockResponseMode = "normal";
+  oidcDiscoveryMockResponseMode = "normal";
+});
 
 function encodePolyline6(coordinates) {
   let previousLatitude = 0;
@@ -69,7 +95,23 @@ function request(path, { token, ...options } = {}) {
   return fetch(`${baseUrl}${path}`, { ...options, headers });
 }
 
-async function issueAccessToken(subject, audience = "openhike-api") {
+async function createLoopRouteFixture() {
+  const response = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      loop: true,
+      trailIds: [routeTrailId]
+    })
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+async function issueAccessToken(subject, audience = "openhike-api", options = {}) {
   assert.ok(signingKey);
   return new SignJWT({
     email: "integration@example.test",
@@ -77,12 +119,21 @@ async function issueAccessToken(subject, audience = "openhike-api") {
     name: "Integration Hiker"
   })
     .setProtectedHeader({ alg: "RS256", kid: "openhike-test-key", typ: "JWT" })
-    .setIssuer(providerBaseUrl)
+    .setIssuer(options.issuer ?? providerBaseUrl)
     .setAudience(audience)
     .setSubject(subject)
     .setIssuedAt()
-    .setExpirationTime("5m")
-    .sign(signingKey);
+    .setExpirationTime(options.expirationTime ?? "5m")
+    .sign(options.signingKey ?? signingKey);
+}
+
+async function createAuthenticatedUser(subject) {
+  const accessToken = await issueAccessToken(subject);
+  const accountResponse = await request("/api/auth/me", { token: accessToken });
+  assert.equal(accountResponse.status, 200);
+  const account = await accountResponse.json();
+  createdUserIds.push(account.id);
+  return { accessToken, account, accountResponse };
 }
 
 async function waitForApi() {
@@ -150,6 +201,16 @@ before(async () => {
 
   providerServer = createServer(async (incoming, outgoing) => {
     if (incoming.method === "GET" && incoming.url === "/.well-known/openid-configuration") {
+      if (oidcDiscoveryMockResponseMode === "invalid-json") {
+        outgoing.writeHead(200, { "Content-Type": "application/json" });
+        outgoing.end("{");
+        return;
+      }
+      if (oidcDiscoveryMockResponseMode === "http-error") {
+        outgoing.writeHead(503, { "Content-Type": "application/json" });
+        outgoing.end(JSON.stringify({ error: "temporarily unavailable" }));
+        return;
+      }
       outgoing.writeHead(200, { "Content-Type": "application/json" });
       outgoing.end(JSON.stringify({
         issuer: providerBaseUrl,
@@ -168,6 +229,16 @@ before(async () => {
       return;
     }
     if (incoming.method === "GET" && incoming.url?.startsWith("/v1/search?")) {
+      if (geocodingMockResponseMode === "invalid-json") {
+        outgoing.writeHead(200, { "Content-Type": "application/json" });
+        outgoing.end("{");
+        return;
+      }
+      if (geocodingMockResponseMode === "http-error") {
+        outgoing.writeHead(503, { "Content-Type": "application/json" });
+        outgoing.end(JSON.stringify({ error: "temporarily unavailable" }));
+        return;
+      }
       outgoing.writeHead(200, { "Content-Type": "application/json" });
       outgoing.end(JSON.stringify({
         results: [{
@@ -184,12 +255,39 @@ before(async () => {
       return;
     }
     if (incoming.method === "POST" && incoming.url === "/route") {
+      if (valhallaMockRouteDelayMs > 0) await delay(valhallaMockRouteDelayMs);
+      if (outgoing.destroyed) return;
       const body = await readJsonBody(incoming);
       lastValhallaDifficulty = body.costing_options?.pedestrian?.max_hiking_difficulty;
-      valhallaRouteVerified = body.costing === "pedestrian" &&
+      lastValhallaRouteExclusions = body.exclude_locations ?? [];
+      if (valhallaMockRouteError) {
+        const error = valhallaMockRouteError;
+        valhallaMockRouteError = null;
+        outgoing.writeHead(400, { "Content-Type": "application/json" });
+        outgoing.end(JSON.stringify({ error, status_code: 400 }));
+        return;
+      }
+      if (valhallaMockMalformedRouteResponse) {
+        valhallaMockMalformedRouteResponse = false;
+        outgoing.writeHead(200, { "Content-Type": "application/json" });
+        outgoing.end("{");
+        return;
+      }
+      const firstLocation = body.locations[0];
+      const lastLocation = body.locations.at(-1);
+      valhallaLoopRouteVerified = valhallaLoopRouteVerified || (
+        body.locations.length === 3 &&
+        firstLocation?.lat === lastLocation?.lat &&
+        firstLocation?.lon === lastLocation?.lon
+      );
+      valhallaRestrictedRouteVerified = valhallaRestrictedRouteVerified ||
+        lastValhallaRouteExclusions.length > 0;
+      valhallaRouteVerified = valhallaRouteVerified || (
+        body.costing === "pedestrian" &&
         body.shape_format === "polyline6" && body.locations.length === 2 &&
         body.locations.every((location) => location.radius === 500) &&
-        body.costing_options?.pedestrian?.max_hiking_difficulty === 6;
+        body.costing_options?.pedestrian?.max_hiking_difficulty === 6
+      );
       outgoing.writeHead(200, { "Content-Type": "application/json" });
       outgoing.end(JSON.stringify({
         trip: {
@@ -210,6 +308,30 @@ before(async () => {
       }));
       return;
     }
+    if (incoming.method === "POST" && incoming.url === "/trace_attributes") {
+      const body = await readJsonBody(incoming);
+      valhallaTraceCalls += 1;
+      valhallaTraceVerified = body.shape_match === "map_snap" &&
+        body.shape.length >= 2 &&
+        body.filters?.attributes?.includes("edge.road_class") &&
+        body.filters?.attributes?.includes("edge.use");
+      const useDetour = lastValhallaRouteExclusions.length > 0 &&
+        valhallaMockRoadDetourAvailable;
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({
+        edges: [{
+          road_class: useDetour
+            ? "service_other"
+            : valhallaMockRoadClass,
+          use: useDetour
+            ? "path"
+            : valhallaMockRoadUse,
+          begin_shape_index: 0,
+          end_shape_index: 1
+        }]
+      }));
+      return;
+    }
     if (incoming.method === "POST" && incoming.url === "/height") {
       const body = await readJsonBody(incoming);
       valhallaHeightVerified = body.range === true &&
@@ -221,6 +343,16 @@ before(async () => {
       return;
     }
     if (incoming.method === "GET" && incoming.url?.startsWith("/v1/forecast?")) {
+      if (weatherMockResponseMode === "invalid-json") {
+        outgoing.writeHead(200, { "Content-Type": "application/json" });
+        outgoing.end("{");
+        return;
+      }
+      if (weatherMockResponseMode === "http-error") {
+        outgoing.writeHead(503, { "Content-Type": "application/json" });
+        outgoing.end(JSON.stringify({ error: "temporarily unavailable" }));
+        return;
+      }
       const hours = Array.from({ length: 24 }, (_, hour) =>
         `${today}T${String(hour).padStart(2, "0")}:00`
       );
@@ -268,6 +400,7 @@ before(async () => {
         VALHALLA_TILE_URL: "https://routing.test/region.osm.pbf",
         OIDC_ISSUER_URL: providerBaseUrl,
         OIDC_AUDIENCE: "openhike-api",
+        VALHALLA_REQUEST_TIMEOUT_MS: "250",
         USER_DATA_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
         WEATHER_API_BASE_URL: `${providerBaseUrl}/v1/forecast`,
         GEOCODING_API_BASE_URL: `${providerBaseUrl}/v1/search`
@@ -307,7 +440,7 @@ after(async () => {
   }
 });
 
-test("API validates requests and persists trails and shareable plans", async () => {
+test("health, trail discovery, geocoding, and trail authoring", async () => {
   const health = await request("/healthz");
   assert.equal(health.status, 200);
   assert.equal(health.headers.get("x-content-type-options"), "nosniff");
@@ -376,6 +509,9 @@ test("API validates requests and persists trails and shareable plans", async () 
     .find((feature) => feature.id === createdTrail.id);
   assert.equal(createdTrailFeature.properties.accessNotice, "Seasonal access; verify before travel.");
 
+});
+
+test("Valhalla creates routes and enforces loop constraints", async () => {
   const routeResponse = await request("/api/routes/preview", {
     method: "POST",
     body: JSON.stringify({
@@ -400,22 +536,116 @@ test("API validates requests and persists trails and shareable plans", async () 
   }]);
   assert.deepEqual(route.geometry.coordinates, [[0, 0], [0.01, 0]]);
   assert.ok(valhallaRouteVerified, "the API must request pedestrian routing from Valhalla");
+  assert.ok(valhallaTraceVerified, "the API must inspect mapped road types");
+  assert.ok(valhallaRestrictedRouteVerified, "the API must reroute around disallowed road segments");
   assert.ok(valhallaHeightVerified, "the API must request an elevation profile from Valhalla");
-  assert.deepEqual(route.warnings, []);
+  assert.equal(lastValhallaDifficulty, 6, "the router should use its full difficulty range without a user limit");
+  assert.match(route.warnings[0], /filtered using OpenStreetMap road tags/);
   assert.equal(route.trailCoveragePercent, 100);
 
-  const difficultyPreference = await request("/api/routes/preview", {
+  const loopRouteResponse = await request("/api/routes/preview", {
     method: "POST",
     body: JSON.stringify({
       stops: [
         { latitude: 0, longitude: 0 },
         { latitude: 0, longitude: 0.01 }
       ],
-      maxHikingDifficulty: 2
+      loop: true,
+      trailIds: [routeTrailId]
     })
   });
-  assert.equal(difficultyPreference.status, 200);
-  assert.equal(lastValhallaDifficulty, 2);
+  assert.equal(loopRouteResponse.status, 200);
+  const loopRoute = await loopRouteResponse.json();
+  assert.equal(loopRoute.isLoop, true);
+  assert.ok(valhallaLoopRouteVerified, "loop routing must append the starting waypoint");
+
+  const tooManyLoopStops = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: Array.from({ length: 25 }, (_, index) => ({
+        latitude: 0,
+        longitude: index / 1000
+      })),
+      loop: true
+    })
+  });
+  assert.equal(tooManyLoopStops.status, 400);
+});
+
+test("Valhalla road restrictions and route errors are surfaced", async () => {
+  valhallaMockRouteError = "Exceeded max_distance: 50000.000000";
+  const routeTooLong = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ]
+    })
+  });
+  const routeTooLongResult = await routeTooLong.json();
+  assert.equal(routeTooLong.status, 502);
+  assert.match(routeTooLongResult.error, /exceeds Valhalla's maximum routing distance/i);
+
+  valhallaMockRoadClass = "unclassified";
+  valhallaMockRoadUse = "road";
+  const localRoadPreference = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      roadPreference: "local_roads"
+    })
+  });
+  assert.equal(localRoadPreference.status, 200);
+  assert.equal(lastValhallaRouteExclusions.length, 0);
+
+  valhallaMockRoadClass = "trunk";
+  const filteredLocalRoadPreference = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      roadPreference: "local_roads"
+    })
+  });
+  const filteredLocalRoadResult = await filteredLocalRoadPreference.json();
+  assert.equal(filteredLocalRoadPreference.status, 200);
+  assert.match(filteredLocalRoadResult.warnings[0], /filtered using OpenStreetMap road tags/);
+
+  const traceCallsBeforeHighways = valhallaTraceCalls;
+  const highwaysPreference = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      roadPreference: "highways"
+    })
+  });
+  assert.equal(highwaysPreference.status, 200);
+  assert.equal(valhallaTraceCalls, traceCallsBeforeHighways);
+
+  valhallaMockRoadDetourAvailable = false;
+  const noPathPreference = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      roadPreference: "paths"
+    })
+  });
+  const noPathResult = await noPathPreference.json();
+  assert.equal(noPathPreference.status, 502);
+  assert.match(noPathResult.error, /No route using only mapped trails and pedestrian paths/);
+  valhallaMockRoadDetourAvailable = true;
 
   const lowTrailCoverage = await request("/api/routes/preview", {
     method: "POST",
@@ -429,7 +659,7 @@ test("API validates requests and persists trails and shareable plans", async () 
   });
   const lowTrailCoverageResult = await lowTrailCoverage.json();
   assert.equal(lowTrailCoverageResult.trailCoveragePercent, 0);
-  assert.match(lowTrailCoverageResult.warnings[0], /not constrained to selected trails/);
+  assert.ok(lowTrailCoverageResult.warnings.some((warning) => /not constrained to selected trails/.test(warning)));
 
   const snapWarningResponse = await request("/api/routes/preview", {
     method: "POST",
@@ -448,7 +678,9 @@ test("API validates requests and persists trails and shareable plans", async () 
     body: JSON.stringify({ stops: [{ latitude: 200, longitude: 0 }] })
   });
   assert.equal(invalidRoute.status, 400);
+});
 
+test("weather endpoint validates dates and returns forecast values", async () => {
   const invalidWeatherDate = await request(
     "/api/weather?latitude=42&longitude=-71&date=2026-02-31"
   );
@@ -465,12 +697,105 @@ test("API validates requests and persists trails and shareable plans", async () 
   assert.equal(weather.sunriseTime, "06:05");
   assert.equal(weather.sunsetTime, "19:45");
   assert.equal((await request(`/api/weather?latitude=42&longitude=-71&date=${today}&time=25%3A00`)).status, 400);
+});
 
-  const accessToken = await issueAccessToken("integration-user");
-  const accountResponse = await request("/api/auth/me", { token: accessToken });
-  assert.equal(accountResponse.status, 200);
-  const account = await accountResponse.json();
-  createdUserIds.push(account.id);
+test("weather and geocoding map upstream failures to API errors", async () => {
+  geocodingMockResponseMode = "http-error";
+  const geocodingUnavailable = await request("/api/geocoding/search?q=Unavailable%20Mountain");
+  assert.equal(geocodingUnavailable.status, 502);
+  assert.match((await geocodingUnavailable.json()).error, /HTTP 503/);
+
+  geocodingMockResponseMode = "invalid-json";
+  const invalidGeocodingResponse = await request("/api/geocoding/search?q=Malformed%20Mountain");
+  assert.equal(invalidGeocodingResponse.status, 502);
+  assert.match((await invalidGeocodingResponse.json()).error, /invalid JSON/);
+  geocodingMockResponseMode = "normal";
+
+  weatherMockResponseMode = "http-error";
+  const weatherUnavailable = await request(
+    `/api/weather?latitude=43&longitude=-72&date=${today}&time=08%3A00`
+  );
+  assert.equal(weatherUnavailable.status, 502);
+  assert.match((await weatherUnavailable.json()).error, /HTTP 503/);
+
+  weatherMockResponseMode = "invalid-json";
+  const invalidWeatherResponse = await request(
+    `/api/weather?latitude=43&longitude=-72&date=${today}&time=08%3A00`
+  );
+  assert.equal(invalidWeatherResponse.status, 502);
+  assert.match((await invalidWeatherResponse.json()).error, /invalid JSON/);
+  weatherMockResponseMode = "normal";
+});
+
+test("Valhalla timeouts and malformed responses fail clearly", async () => {
+  valhallaMockRouteDelayMs = 1_000;
+  try {
+    const timedOutRoute = await request("/api/routes/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        stops: [
+          { latitude: 0, longitude: 0 },
+          { latitude: 0, longitude: 0.01 }
+        ]
+      })
+    });
+    assert.equal(timedOutRoute.status, 502);
+    assert.match((await timedOutRoute.json()).error, /router could not be reached/i);
+  } finally {
+    await delay(800);
+    valhallaMockRouteDelayMs = 0;
+  }
+
+  valhallaMockMalformedRouteResponse = true;
+  const malformedRoute = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ]
+    })
+  });
+  assert.equal(malformedRoute.status, 502);
+  assert.match((await malformedRoute.json()).error, /invalid JSON/);
+});
+
+test("OIDC validates identity and rejects invalid access tokens", async () => {
+  oidcDiscoveryMockResponseMode = "invalid-json";
+  const invalidDiscovery = await request("/api/auth/me", {
+    token: await issueAccessToken("invalid-discovery")
+  });
+  assert.equal(invalidDiscovery.status, 503);
+  oidcDiscoveryMockResponseMode = "normal";
+
+  const unauthorized = await request("/api/auth/me");
+  assert.equal(unauthorized.status, 401);
+  const wrongAudience = await request("/api/auth/me", {
+    token: await issueAccessToken("wrong-audience", "other-api")
+  });
+  assert.equal(wrongAudience.status, 401);
+  const wrongIssuer = await request("/api/auth/me", {
+    token: await issueAccessToken("wrong-issuer", "openhike-api", {
+      issuer: "https://identity.invalid.test"
+    })
+  });
+  assert.equal(wrongIssuer.status, 401);
+  const expiredToken = await request("/api/auth/me", {
+    token: await issueAccessToken("expired-token", "openhike-api", {
+      expirationTime: Math.floor(Date.now() / 1000) - 60
+    })
+  });
+  assert.equal(expiredToken.status, 401);
+  const otherKey = await generateKeyPair("RS256");
+  const invalidSignature = await request("/api/auth/me", {
+    token: await issueAccessToken("invalid-signature", "openhike-api", {
+      signingKey: otherKey.privateKey
+    })
+  });
+  assert.equal(invalidSignature.status, 401);
+
+  const { accessToken, account, accountResponse } =
+    await createAuthenticatedUser("integration-user");
   assert.equal(account.email, "integration@example.test");
   assert.equal(account.displayName, "Integration Hiker");
   assert.equal(accountResponse.headers.get("cache-control"), "no-store");
@@ -480,11 +805,10 @@ test("API validates requests and persists trails and shareable plans", async () 
   );
   assert.equal(storedAccountData.rows[0].email_ciphertext.includes("integration@example.test"), false);
   assert.equal(storedAccountData.rows[0].display_name_ciphertext.includes("Integration Hiker"), false);
-  const wrongAudience = await request("/api/auth/me", {
-    token: await issueAccessToken("wrong-audience", "other-api")
-  });
-  assert.equal(wrongAudience.status, 401);
+});
 
+test("logbook data is private, encrypted, and safely imported/exported", async () => {
+  const { accessToken } = await createAuthenticatedUser("integration-logbook-user");
   const gpx = `<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg><trkpt lat="42" lon="-71"></trkpt><trkpt lat="42.01" lon="-71.01"></trkpt></trkseg></trk></gpx>`;
   const createLogEntry = await request("/api/logbook", {
     method: "POST",
@@ -561,13 +885,16 @@ test("API validates requests and persists trails and shareable plans", async () 
     })
   });
   assert.equal(rejectedDate.status, 400);
+});
 
+test("private and public plans persist and enforce access rules", async () => {
+  const loopRoute = await createLoopRouteFixture();
   const waypointId = randomUUID();
   const privatePlan = {
     name: "Private test hike",
     isPublic: false,
     trailIds: [trailId],
-    route,
+    route: loopRoute,
     waypoints: [{
       id: waypointId,
       label: "Trailhead",
@@ -611,6 +938,7 @@ test("API validates requests and persists trails and shareable plans", async () 
   assert.equal(savedPrivate.route.ascentMeters, 45);
   assert.equal(savedPrivate.route.instructions[0].instruction, "Walk along Example Trail.");
   assert.equal(savedPrivate.route.trailCoveragePercent, 100);
+  assert.equal(savedPrivate.route.isLoop, true);
   const privatePlanList = await request("/api/plans", { token: ownerToken });
   assert.equal((await privatePlanList.json())[0].name, privatePlan.name);
 
@@ -627,7 +955,7 @@ test("API validates requests and persists trails and shareable plans", async () 
     name: "Public test hike",
     isPublic: true,
     trailIds: [routeTrailId],
-    route,
+    route: loopRoute,
     waypoints: []
   };
   const createPublic = await request("/api/plans", {
@@ -645,6 +973,7 @@ test("API validates requests and persists trails and shareable plans", async () 
   assert.equal(savedPublic.name, publicPlan.name);
   assert.equal(savedPublic.route.trailCoveragePercent, 100);
   assert.equal(savedPublic.route.instructions[0].instruction, "Walk along Example Trail.");
+  assert.equal(savedPublic.route.isLoop, true);
   assert.equal(savedPublic.selectedTrails[0].id, routeTrailId);
 
   const invalidPlan = await request("/api/plans", {
@@ -653,7 +982,9 @@ test("API validates requests and persists trails and shareable plans", async () 
     body: JSON.stringify({ ...publicPlan, name: "" })
   });
   assert.equal(invalidPlan.status, 400);
+});
 
+test("legacy private plan migration requires encryption and preserves data", async () => {
   const legacyPlanId = randomUUID();
   const legacyWaypointId = randomUUID();
   await db.query(
@@ -737,12 +1068,21 @@ test("production API configuration refuses insecure origins and database transpo
     ...process.env,
     DATABASE_URL: "postgres://openhike:example@localhost:5432/openhike",
     NODE_ENV: "production",
-    ROUTING_PROVIDER: "disabled",
+    ROUTING_PROVIDER: "valhalla",
+    VALHALLA_API_BASE_URL: "https://router.example.test",
     WEATHER_API_BASE_URL: "https://api.open-meteo.com/v1/forecast",
     OIDC_ISSUER_URL: "https://identity.example.test",
     OIDC_AUDIENCE: "openhike-api",
     USER_DATA_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64")
   };
+  const unsupportedRouter = spawnSync(process.execPath, ["--input-type=module", "-e", configImport], {
+    cwd: process.cwd(),
+    env: { ...baseEnvironment, ROUTING_PROVIDER: "openrouteservice" },
+    encoding: "utf8"
+  });
+  assert.notEqual(unsupportedRouter.status, 0);
+  assert.match(unsupportedRouter.stderr, /ROUTING_PROVIDER/);
+
   const insecure = spawnSync(process.execPath, ["--input-type=module", "-e", configImport], {
     cwd: process.cwd(),
     env: { ...baseEnvironment, DATABASE_SSL_MODE: "disable", WEB_ORIGIN: "http://example.test" },

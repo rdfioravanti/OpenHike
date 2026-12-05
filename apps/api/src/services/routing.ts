@@ -1,32 +1,30 @@
 import { z } from "zod";
-import type { RoutePreview, RoutePreviewInput } from "@openhike/shared";
+import type {
+  RoutePreview,
+  RoutePreviewInput,
+  RouteRoadPreference
+} from "@openhike/shared";
 import { env } from "../config.js";
 
 export class RoutingUnavailableError extends Error {}
 
 export class RoutingProviderError extends Error {}
 
-const routeResponseSchema = z.object({
-  features: z.array(z.object({
-    geometry: z.object({
-      type: z.literal("LineString"),
-      coordinates: z.array(z.array(z.number()).min(2).max(3)).min(2)
-    }),
-    properties: z.object({
-      summary: z.object({
-        distance: z.number().nonnegative(),
-        duration: z.number().nonnegative()
-      }).optional(),
-      segments: z.array(z.object({
-        steps: z.array(z.object({
-          instruction: z.string().trim().min(1).max(500),
-          distance: z.number().nonnegative(),
-          duration: z.number().nonnegative()
-        })).max(1000).optional()
-      }).passthrough()).optional()
-    }).passthrough()
-  })).min(1)
-});
+class ValhallaRouteRequestError extends RoutingProviderError {
+  readonly isDistanceLimit: boolean;
+
+  constructor(readonly status: number, detail?: string) {
+    const cleanDetail = cleanValhallaErrorDetail(detail);
+    const isDistanceLimit = cleanDetail !== undefined &&
+      /max(?:imum)?[_\s-]*distance|distance.{0,60}(?:exceed|limit)|(?:exceed|limit).{0,60}distance/i.test(cleanDetail);
+    super(isDistanceLimit
+      ? "This route exceeds Valhalla's maximum routing distance. Try a shorter route or split it into smaller routes."
+      : cleanDetail
+        ? `Valhalla could not calculate this route: ${cleanDetail}`
+        : `Valhalla could not calculate this route (HTTP ${status}).`);
+    this.isDistanceLimit = isDistanceLimit;
+  }
+}
 
 const valhallaRouteResponseSchema = z.object({
   trip: z.object({
@@ -53,6 +51,117 @@ const valhallaHeightResponseSchema = z.object({
   range_height: z.array(z.tuple([z.number().nonnegative(), z.number().nullable()]))
 });
 
+const valhallaTraceAttributesResponseSchema = z.object({
+  edges: z.array(z.object({
+    road_class: z.enum([
+      "motorway",
+      "trunk",
+      "primary",
+      "secondary",
+      "tertiary",
+      "unclassified",
+      "residential",
+      "service_other"
+    ]),
+    use: z.string().min(1),
+    begin_shape_index: z.number().int().nonnegative(),
+    end_shape_index: z.number().int().nonnegative()
+  })).min(1)
+});
+
+const valhallaRouteErrorResponseSchema = z.object({
+  error: z.string().trim().min(1).max(4096)
+}).passthrough();
+
+function cleanValhallaErrorDetail(detail?: string): string | undefined {
+  return detail
+    ?.replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 250);
+}
+
+function parseValhallaErrorDetail(body: string): string | undefined {
+  try {
+    const parsed = valhallaRouteErrorResponseSchema.safeParse(JSON.parse(body));
+    return parsed.success ? parsed.data.error : undefined;
+  } catch (cause) {
+    if (cause instanceof SyntaxError) return undefined;
+    throw cause;
+  }
+}
+
+const pathUses = new Set([
+  "bridleway",
+  "cycleway",
+  "footway",
+  "mountain_bike",
+  "path",
+  "steps",
+  "track"
+]);
+const localRoadClasses = new Set([
+  "residential",
+  "service_other",
+  "tertiary",
+  "unclassified",
+  "secondary"
+]);
+const maxRouteRestrictionAttempts = 5;
+const maxExcludedRoadLocations = 50;
+
+function isRoadAllowed(
+  edge: z.infer<typeof valhallaTraceAttributesResponseSchema>["edges"][number],
+  preference: RouteRoadPreference
+): boolean {
+  if (preference === "highways") return true;
+  if (pathUses.has(edge.use)) return true;
+  return preference === "local_roads" && localRoadClasses.has(edge.road_class);
+}
+
+function routeRestrictionError(preference: RouteRoadPreference): RoutingProviderError {
+  return new RoutingProviderError(
+    preference === "paths"
+      ? "No route using only mapped trails and pedestrian paths was found. Try allowing local roads or adjust the waypoints."
+      : "No route avoiding motorway, trunk, and primary road segments was found. Try allowing highways or adjust the waypoints."
+  );
+}
+
+function restrictionLocations(
+  edges: z.infer<typeof valhallaTraceAttributesResponseSchema>["edges"],
+  coordinates: number[][],
+  existing: Array<{ lat: number; lon: number }>
+): Array<{ lat: number; lon: number }> {
+  const locations: Array<{ lat: number; lon: number }> = [];
+  const seen = new Set(existing.map(({ lat, lon }) => `${lat.toFixed(6)},${lon.toFixed(6)}`));
+
+  for (const edge of edges) {
+    const midpointIndex = Math.floor((edge.begin_shape_index + edge.end_shape_index) / 2);
+    const coordinate = coordinates[midpointIndex];
+    const endCoordinate = coordinates[edge.end_shape_index];
+    if (
+      !coordinate ||
+      !endCoordinate ||
+      edge.end_shape_index < edge.begin_shape_index ||
+      edge.end_shape_index >= coordinates.length
+    ) {
+      throw new RoutingProviderError("Valhalla returned invalid road segment indexes.");
+    }
+    const [startLon, startLat] = coordinate;
+    const [endLon, endLat] = endCoordinate;
+    const [lon, lat] = midpointIndex === edge.begin_shape_index &&
+      edge.end_shape_index > edge.begin_shape_index
+      ? [(startLon + endLon) / 2, (startLat + endLat) / 2]
+      : coordinate;
+    const key = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    locations.push({ lat, lon });
+  }
+
+  return locations;
+}
+
 function distanceBetweenMeters(first: number[], second: number[]): number {
   const radians = (degrees: number) => degrees * Math.PI / 180;
   const [firstLon, firstLat] = first;
@@ -63,38 +172,6 @@ function distanceBetweenMeters(first: number[], second: number[]): number {
     Math.cos(radians(firstLat)) * Math.cos(radians(secondLat)) *
     Math.sin(longitudeDelta / 2) ** 2;
   return 6_371_000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-function makeElevationProfile(coordinates: number[][]) {
-  if (!coordinates.every((coordinate) => coordinate.length === 3)) {
-    return {
-      profile: [],
-      ascentMeters: null,
-      descentMeters: null
-    };
-  }
-
-  let distanceMeters = 0;
-  let ascentMeters = 0;
-  let descentMeters = 0;
-  const profile = coordinates.map((coordinate, index) => {
-    if (index > 0) {
-      distanceMeters += distanceBetweenMeters(coordinates[index - 1], coordinate);
-      const elevationDelta = coordinate[2] - coordinates[index - 1][2];
-      if (elevationDelta > 3) ascentMeters += elevationDelta;
-      if (elevationDelta < -3) descentMeters -= elevationDelta;
-    }
-    return {
-      distanceMeters,
-      elevationMeters: coordinate[2]
-    };
-  });
-
-  const sampleStride = Math.max(1, Math.ceil(profile.length / 1000));
-  const sampledProfile = profile.filter((_, index) =>
-    index % sampleStride === 0 || index === profile.length - 1
-  );
-  return { profile: sampledProfile, ascentMeters, descentMeters };
 }
 
 function decodePolyline6(encoded: string): number[][] {
@@ -145,7 +222,7 @@ async function postToValhalla(path: string, body: unknown): Promise<unknown> {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000)
+      signal: AbortSignal.timeout(env.VALHALLA_REQUEST_TIMEOUT_MS)
     });
   } catch {
     throw new RoutingProviderError(
@@ -153,7 +230,14 @@ async function postToValhalla(path: string, body: unknown): Promise<unknown> {
     );
   }
   if (!response.ok) {
-    throw new RoutingProviderError(`The self-hosted Valhalla router returned HTTP ${response.status}.`);
+    const detail = parseValhallaErrorDetail(await response.text());
+    if (path === "/route") {
+      throw new ValhallaRouteRequestError(response.status, detail);
+    }
+    const cleanDetail = cleanValhallaErrorDetail(detail);
+    throw new RoutingProviderError(cleanDetail
+      ? `Valhalla ${path} failed: ${cleanDetail}`
+      : `The self-hosted Valhalla router returned HTTP ${response.status}.`);
   }
   try {
     return await response.json() as unknown;
@@ -165,18 +249,8 @@ async function postToValhalla(path: string, body: unknown): Promise<unknown> {
 export async function getRoutingReadiness(): Promise<{
   provider: string;
   ready: boolean;
-  status: "ready" | "not_configured" | "starting" | "disabled";
+  status: "ready" | "not_configured" | "starting";
 }> {
-  if (env.ROUTING_PROVIDER === "disabled") {
-    return { provider: "disabled", ready: false, status: "disabled" };
-  }
-  if (env.ROUTING_PROVIDER === "openrouteservice") {
-    return {
-      provider: "openrouteservice",
-      ready: Boolean(env.ROUTING_API_KEY),
-      status: env.ROUTING_API_KEY ? "ready" : "not_configured"
-    };
-  }
   if (!env.VALHALLA_TILE_URL) {
     return { provider: "valhalla", ready: false, status: "not_configured" };
   }
@@ -208,31 +282,107 @@ async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePrev
     costing: "pedestrian",
     costing_options: {
       pedestrian: {
-        max_hiking_difficulty: input.maxHikingDifficulty
+        max_hiking_difficulty: 6
       }
     },
     units: "kilometers",
     shape_format: "polyline6"
   };
-  const routeResult = valhallaRouteResponseSchema.safeParse(
-    await postToValhalla("/route", routeBody)
-  );
-  if (!routeResult.success) {
-    throw new RoutingProviderError("Valhalla returned an unsupported route response.");
+  const excludedLocations: Array<{ lat: number; lon: number }> = [];
+  let routeResult: z.infer<typeof valhallaRouteResponseSchema> | null = null;
+  let coordinates: number[][] = [];
+
+  for (let attempt = 0; attempt < maxRouteRestrictionAttempts; attempt += 1) {
+    let response: unknown;
+    try {
+      response = await postToValhalla("/route", {
+        ...routeBody,
+        ...(excludedLocations.length > 0 ? { exclude_locations: excludedLocations } : {})
+      });
+    } catch (cause) {
+      if (
+        cause instanceof ValhallaRouteRequestError &&
+        cause.status === 400 &&
+        excludedLocations.length > 0 &&
+        !cause.isDistanceLimit
+      ) {
+        throw routeRestrictionError(input.roadPreference);
+      }
+      throw cause;
+    }
+
+    const parsedRoute = valhallaRouteResponseSchema.safeParse(response);
+    if (!parsedRoute.success) {
+      throw new RoutingProviderError("Valhalla returned an unsupported route response.");
+    }
+    const routeCoordinates = parsedRoute.data.trip.legs.reduce<number[][]>((combined, leg) => {
+      const legCoordinates = decodePolyline6(leg.shape);
+      const first = legCoordinates[0];
+      const lastCombined = combined.at(-1);
+      const startsAtLastPoint = first && lastCombined &&
+        first[0] === lastCombined[0] && first[1] === lastCombined[1];
+      return combined.concat(startsAtLastPoint ? legCoordinates.slice(1) : legCoordinates);
+    }, []);
+    if (routeCoordinates.length < 2) {
+      throw new RoutingProviderError("Valhalla returned a route with too few coordinates.");
+    }
+
+    if (input.roadPreference === "highways") {
+      routeResult = parsedRoute.data;
+      coordinates = routeCoordinates;
+      break;
+    }
+
+    const traceResult = valhallaTraceAttributesResponseSchema.safeParse(
+      await postToValhalla("/trace_attributes", {
+        shape: routeCoordinates.map(([lon, lat]) => ({ lat, lon })),
+        costing: "pedestrian",
+        costing_options: routeBody.costing_options,
+        shape_match: "map_snap",
+        filters: {
+          action: "include",
+          attributes: [
+            "edge.road_class",
+            "edge.use",
+            "edge.begin_shape_index",
+            "edge.end_shape_index"
+          ]
+        }
+      })
+    );
+    if (!traceResult.success) {
+      throw new RoutingProviderError("Valhalla returned unsupported road-class data.");
+    }
+
+    const restrictedEdges = traceResult.data.edges.filter((edge) =>
+      !isRoadAllowed(edge, input.roadPreference)
+    );
+    if (restrictedEdges.length === 0) {
+      routeResult = parsedRoute.data;
+      coordinates = routeCoordinates;
+      break;
+    }
+    if (attempt === maxRouteRestrictionAttempts - 1) {
+      throw routeRestrictionError(input.roadPreference);
+    }
+
+    const newLocations = restrictionLocations(
+      restrictedEdges,
+      routeCoordinates,
+      excludedLocations
+    );
+    if (
+      newLocations.length === 0 ||
+      excludedLocations.length + newLocations.length > maxExcludedRoadLocations
+    ) {
+      throw routeRestrictionError(input.roadPreference);
+    }
+    excludedLocations.push(...newLocations);
   }
 
-  const coordinates = routeResult.data.trip.legs.reduce<number[][]>((combined, leg) => {
-    const legCoordinates = decodePolyline6(leg.shape);
-    const first = legCoordinates[0];
-    const lastCombined = combined.at(-1);
-    const startsAtLastPoint = first && lastCombined &&
-      first[0] === lastCombined[0] && first[1] === lastCombined[1];
-    return combined.concat(startsAtLastPoint ? legCoordinates.slice(1) : legCoordinates);
-  }, []);
-  if (coordinates.length < 2) {
-    throw new RoutingProviderError("Valhalla returned a route with too few coordinates.");
-  }
-  const warnings = routeResult.data.trip.locations
+  if (!routeResult) throw routeRestrictionError(input.roadPreference);
+
+  const warnings = routeResult.trip.locations
     ?.flatMap((location, index) => {
       const requested = input.stops[index];
       if (!requested) return [];
@@ -244,6 +394,11 @@ async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePrev
         ? [`Waypoint ${index + 1} snapped about ${Math.round(snapDistance)} m to the walking network.`]
         : [];
     }) ?? [];
+  if (excludedLocations.length > 0) {
+    warnings.push(
+      "Route segments were filtered using OpenStreetMap road tags. Map and access data may be incomplete; verify the route before hiking."
+    );
+  }
 
   const heightStride = Math.max(1, Math.ceil(coordinates.length / 1000));
   const heightShape = coordinates
@@ -289,12 +444,12 @@ async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePrev
 
   return {
     geometry: { type: "LineString", coordinates },
-    distanceMeters: routeResult.data.trip.summary.length * 1000,
-    durationSeconds: routeResult.data.trip.summary.time,
+    distanceMeters: routeResult.trip.summary.length * 1000,
+    durationSeconds: routeResult.trip.summary.time,
     ascentMeters,
     descentMeters,
     elevationProfile,
-    instructions: routeResult.data.trip.legs.flatMap((leg) =>
+    instructions: routeResult.trip.legs.flatMap((leg) =>
       (leg.maneuvers ?? []).map((maneuver) => ({
         instruction: maneuver.instruction,
         distanceMeters: maneuver.length * 1000,
@@ -303,81 +458,19 @@ async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePrev
     ),
     warnings,
     trailCoveragePercent: null,
+    isLoop: input.loop,
     provider: "Valhalla / OpenStreetMap"
   };
 }
 
 export async function previewRoute(input: RoutePreviewInput): Promise<RoutePreview> {
-  if (env.ROUTING_PROVIDER === "valhalla") {
-    return previewValhallaRoute(input);
-  }
-  if (env.ROUTING_PROVIDER === "disabled") {
-    throw new RoutingUnavailableError(
-      "Hiking route calculation is disabled. Set ROUTING_PROVIDER=valhalla to use the self-hosted router."
-    );
-  }
-  if (!env.ROUTING_API_KEY) {
-    throw new RoutingUnavailableError(
-      "OpenRouteService is selected but has no server-side API key configured."
-    );
-  }
+  const firstStop = input.stops[0];
+  const lastStop = input.stops.at(-1);
+  const isClosed = firstStop?.latitude === lastStop?.latitude &&
+    firstStop?.longitude === lastStop?.longitude;
+  const routeInput = input.loop && !isClosed && firstStop
+    ? { ...input, stops: [...input.stops, firstStop] }
+    : input;
 
-  const endpoint = new URL("/v2/directions/foot-hiking/geojson", env.ROUTING_API_BASE_URL);
-  let response: Response;
-  try {
-    response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: env.ROUTING_API_KEY,
-        "Content-Type": "application/json",
-        Accept: "application/geo+json"
-      },
-      body: JSON.stringify({
-        coordinates: input.stops.map(({ longitude, latitude }) => [longitude, latitude]),
-        elevation: true,
-        instructions: true,
-        instructions_format: "text"
-      }),
-      signal: AbortSignal.timeout(15_000)
-    });
-  } catch {
-    throw new RoutingProviderError("The route provider could not be reached.");
-  }
-  if (!response.ok) {
-    throw new RoutingProviderError(`The route provider returned HTTP ${response.status}.`);
-  }
-
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
-    throw new RoutingProviderError("The route provider returned invalid JSON.");
-  }
-  const parsed = routeResponseSchema.safeParse(body);
-  if (!parsed.success) {
-    throw new RoutingProviderError("The route provider returned an unsupported route response.");
-  }
-  const feature = parsed.data.features[0];
-  if (!feature) throw new RoutingProviderError("The route provider returned no route.");
-  const elevation = makeElevationProfile(feature.geometry.coordinates);
-
-  return {
-    geometry: feature.geometry,
-    distanceMeters: feature.properties.summary?.distance ??
-      elevation.profile.at(-1)?.distanceMeters ?? 0,
-    durationSeconds: feature.properties.summary?.duration ?? null,
-    ascentMeters: elevation.ascentMeters,
-    descentMeters: elevation.descentMeters,
-    elevationProfile: elevation.profile,
-    instructions: feature.properties.segments?.flatMap((segment) =>
-      segment.steps ?? []
-    ).map((step) => ({
-      instruction: step.instruction,
-      distanceMeters: step.distance,
-      durationSeconds: step.duration
-    })) ?? [],
-    warnings: [],
-    trailCoveragePercent: null,
-    provider: "openrouteservice"
-  };
+  return previewValhallaRoute(routeInput);
 }

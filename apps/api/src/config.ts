@@ -18,10 +18,9 @@ const envSchema = z.object({
     (value) => value === "" ? undefined : value,
     z.string().min(32).optional()
   ),
-  ROUTING_PROVIDER: z.enum(["disabled", "openrouteservice", "valhalla"]).default("valhalla"),
-  ROUTING_API_KEY: z.string().optional(),
-  ROUTING_API_BASE_URL: z.string().url().default("https://api.openrouteservice.org"),
+  ROUTING_PROVIDER: z.literal("valhalla").default("valhalla"),
   VALHALLA_API_BASE_URL: z.string().url().default("http://localhost:8002"),
+  VALHALLA_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(30_000),
   VALHALLA_TILE_URL: z.preprocess(
     (value) => value === "" ? undefined : value,
     z.string().url().optional()
@@ -75,10 +74,7 @@ if (env.NODE_ENV === "production") {
   if (
     !env.GEOCODING_API_BASE_URL.startsWith("https://") ||
     !env.WEATHER_API_BASE_URL.startsWith("https://") ||
-    (env.ROUTING_PROVIDER === "openrouteservice" &&
-      !env.ROUTING_API_BASE_URL.startsWith("https://")) ||
-    (env.ROUTING_PROVIDER === "valhalla" &&
-      !env.VALHALLA_API_BASE_URL.startsWith("https://"))
+    !env.VALHALLA_API_BASE_URL.startsWith("https://")
   ) {
     throw new Error("Weather and routing providers must use HTTPS in production.");
   }
@@ -92,6 +88,3 @@ if (env.NODE_ENV === "production") {
   }
 }
 
-if (env.ROUTING_PROVIDER === "openrouteservice" && !env.ROUTING_API_KEY) {
-  throw new Error("ROUTING_API_KEY is required when ROUTING_PROVIDER=openrouteservice.");
-}

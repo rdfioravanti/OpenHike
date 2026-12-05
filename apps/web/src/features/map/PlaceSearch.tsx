@@ -3,6 +3,7 @@ import type { PlaceSearchResult } from "@openhike/shared";
 import { api } from "../../api/client";
 
 interface PlaceSearchProps {
+  canAddWaypoint: boolean;
   onGoToPlace: (place: PlaceSearchResult) => void;
   onAddWaypoint: (place: PlaceSearchResult) => void;
 }
@@ -11,7 +12,7 @@ function placeContext(place: PlaceSearchResult): string {
   return [place.region, place.country].filter(Boolean).join(", ");
 }
 
-export function PlaceSearch({ onGoToPlace, onAddWaypoint }: PlaceSearchProps) {
+export function PlaceSearch({ canAddWaypoint, onGoToPlace, onAddWaypoint }: PlaceSearchProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<PlaceSearchResult[]>([]);
@@ -127,16 +128,20 @@ export function PlaceSearch({ onGoToPlace, onAddWaypoint }: PlaceSearchProps) {
       {selectedPlace && (
         <div className="map-search-selected">
           <span>Showing {selectedPlace.name}</span>
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={() => {
-              onAddWaypoint(selectedPlace);
-              setSelectedPlace(null);
-            }}
-          >
-            Add as waypoint
-          </button>
+          {canAddWaypoint
+            ? (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => {
+                  onAddWaypoint(selectedPlace);
+                  setSelectedPlace(null);
+                }}
+              >
+                Add as waypoint
+              </button>
+            )
+            : <span>Trail drawing is active; add points on the map.</span>}
         </div>
       )}
     </div>

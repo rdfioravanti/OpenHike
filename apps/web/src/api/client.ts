@@ -2,6 +2,7 @@ import type {
   PlanInput,
   PlanSummary,
   RoutePreview,
+  RouteRoadPreference,
   PlaceSearchResult,
   HikeLogEntry,
   HikeLogInput,
@@ -97,12 +98,13 @@ export const api = {
   previewRoute(
     stops: Coordinate[],
     trailIds: string[],
-    maxHikingDifficulty: number,
+    roadPreference: RouteRoadPreference,
+    loop: boolean,
     signal?: AbortSignal
   ) {
     return request<RoutePreview>("/api/routes/preview", {
       method: "POST",
-      body: JSON.stringify({ stops, trailIds, maxHikingDifficulty }),
+      body: JSON.stringify({ stops, trailIds, roadPreference, loop }),
       signal
     });
   },

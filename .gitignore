@@ -7,6 +7,8 @@ dist/
 !.env.example
 .DS_Store
 coverage/
+playwright-report/
+test-results/
 
 # OpenStreetMap extracts and generated Valhalla routing data are local-only.
 *.osm.pbf

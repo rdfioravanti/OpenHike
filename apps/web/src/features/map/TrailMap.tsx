@@ -9,6 +9,7 @@ import type {
   WaypointInput
 } from "@openhike/shared";
 import { PlaceSearch } from "./PlaceSearch";
+import { formatDistance, type UnitSystem } from "../settings/units";
 
 const lightMapStyle = import.meta.env.VITE_MAP_STYLE_URL ??
   "https://tiles.openfreemap.org/styles/liberty";
@@ -48,10 +49,177 @@ function getMapStyle(basemap: Basemap, isDark: boolean) {
   return isDark ? darkMapStyle : lightMapStyle;
 }
 
+function drawPrintMapDecorations(
+  context: CanvasRenderingContext2D,
+  canvas: HTMLCanvasElement,
+  map: MapLibreMap,
+  unitSystem: UnitSystem
+) {
+  const containerWidth = map.getContainer().clientWidth;
+  if (containerWidth <= 0) return;
+  const pixelRatio = canvas.width / containerWidth;
+  const referencePixels = Math.min(100, containerWidth / 4);
+  const center = map.project(map.getCenter());
+  const referenceStart = map.unproject([center.x - referencePixels / 2, center.y]);
+  const referenceEnd = map.unproject([center.x + referencePixels / 2, center.y]);
+  const metersPerPixel = referenceStart.distanceTo(referenceEnd) / referencePixels;
+  const maxScaleDistance = metersPerPixel * Math.min(120, map.getContainer().clientWidth * 0.2);
+  if (!Number.isFinite(pixelRatio) || pixelRatio <= 0 || !Number.isFinite(maxScaleDistance) || maxScaleDistance <= 0) {
+    return;
+  }
+
+  const magnitude = 10 ** Math.floor(Math.log10(maxScaleDistance));
+  const normalizedDistance = maxScaleDistance / magnitude;
+  const scaleFactor = normalizedDistance >= 5 ? 5 : normalizedDistance >= 2 ? 2 : 1;
+  const scaleDistance = scaleFactor * magnitude;
+  const scaleWidth = (scaleDistance / metersPerPixel) * pixelRatio;
+  const margin = 14 * pixelRatio;
+  const scaleBoxWidth = scaleWidth + 18 * pixelRatio;
+  const scaleBoxHeight = 42 * pixelRatio;
+  const scaleBoxX = margin;
+  const scaleBoxY = canvas.height - margin - scaleBoxHeight;
+
+  context.save();
+  context.fillStyle = "rgba(255, 255, 255, 0.94)";
+  context.strokeStyle = "#526057";
+  context.lineWidth = pixelRatio;
+  context.fillRect(scaleBoxX, scaleBoxY, scaleBoxWidth, scaleBoxHeight);
+  context.strokeRect(scaleBoxX, scaleBoxY, scaleBoxWidth, scaleBoxHeight);
+  context.fillStyle = "#17241d";
+  context.font = `600 ${11 * pixelRatio}px sans-serif`;
+  context.textAlign = "left";
+  context.textBaseline = "alphabetic";
+  context.fillText(formatDistance(scaleDistance, unitSystem), scaleBoxX + 9 * pixelRatio, scaleBoxY + 15 * pixelRatio);
+  context.fillRect(scaleBoxX + 9 * pixelRatio, scaleBoxY + 25 * pixelRatio, scaleWidth, 3 * pixelRatio);
+  context.fillRect(scaleBoxX + 9 * pixelRatio, scaleBoxY + 22 * pixelRatio, 2 * pixelRatio, 9 * pixelRatio);
+  context.fillRect(scaleBoxX + 9 * pixelRatio + scaleWidth - 2 * pixelRatio, scaleBoxY + 22 * pixelRatio, 2 * pixelRatio, 9 * pixelRatio);
+
+  const compassBoxWidth = 42 * pixelRatio;
+  const compassBoxHeight = 56 * pixelRatio;
+  const compassBoxX = canvas.width - margin - compassBoxWidth;
+  const compassBoxY = margin;
+  context.fillStyle = "rgba(255, 255, 255, 0.94)";
+  context.fillRect(compassBoxX, compassBoxY, compassBoxWidth, compassBoxHeight);
+  context.strokeRect(compassBoxX, compassBoxY, compassBoxWidth, compassBoxHeight);
+  context.fillStyle = "#17241d";
+  context.font = `700 ${12 * pixelRatio}px sans-serif`;
+  context.textAlign = "center";
+  context.fillText("N", compassBoxX + compassBoxWidth / 2, compassBoxY + 14 * pixelRatio);
+  context.translate(compassBoxX + compassBoxWidth / 2, compassBoxY + 37 * pixelRatio);
+  context.rotate(-map.getBearing() * Math.PI / 180);
+  context.beginPath();
+  context.moveTo(0, -11 * pixelRatio);
+  context.lineTo(7 * pixelRatio, 8 * pixelRatio);
+  context.lineTo(0, 4 * pixelRatio);
+  context.lineTo(-7 * pixelRatio, 8 * pixelRatio);
+  context.closePath();
+  context.fill();
+  context.restore();
+}
+
+function draftTrailPointCollection(coordinates: Coordinate[]) {
+  return {
+    type: "FeatureCollection" as const,
+    features: coordinates.map(({ longitude, latitude }, index) => {
+      const position: [number, number] = [longitude, latitude];
+      return {
+        type: "Feature" as const,
+        properties: { index },
+        geometry: { type: "Point" as const, coordinates: position }
+      };
+    })
+  };
+}
+
+function distanceBetweenCoordinatesMeters(first: number[], second: number[]): number {
+  const radians = (degrees: number) => degrees * Math.PI / 180;
+  const [firstLongitude, firstLatitude] = first;
+  const [secondLongitude, secondLatitude] = second;
+  const latitudeDelta = radians(secondLatitude - firstLatitude);
+  const longitudeDelta = radians(secondLongitude - firstLongitude);
+  const a = Math.sin(latitudeDelta / 2) ** 2 +
+    Math.cos(radians(firstLatitude)) * Math.cos(radians(secondLatitude)) *
+    Math.sin(longitudeDelta / 2) ** 2;
+  const clampedA = Math.min(1, Math.max(0, a));
+  return 6_371_000 * 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1 - clampedA));
+}
+
+function routeCoordinateAtDistance(
+  route: RoutePreview | null,
+  distanceMeters: number | null
+): [number, number] | null {
+  if (!route || distanceMeters === null || !Number.isFinite(distanceMeters) || distanceMeters < 0) {
+    return null;
+  }
+  const coordinates = route.geometry.coordinates;
+  const first = coordinates[0];
+  if (!first || first.length < 2) return null;
+  let distanceAlongRoute = 0;
+
+  for (let index = 1; index < coordinates.length; index += 1) {
+    const start = coordinates[index - 1];
+    const end = coordinates[index];
+    if (!start || !end || start.length < 2 || end.length < 2) continue;
+    const segmentDistance = distanceBetweenCoordinatesMeters(start, end);
+    if (distanceMeters <= distanceAlongRoute + segmentDistance) {
+      const segmentProgress = segmentDistance === 0
+        ? 0
+        : (distanceMeters - distanceAlongRoute) / segmentDistance;
+      return [
+        start[0] + (end[0] - start[0]) * segmentProgress,
+        start[1] + (end[1] - start[1]) * segmentProgress
+      ];
+    }
+    distanceAlongRoute += segmentDistance;
+  }
+
+  const last = coordinates.at(-1);
+  return last && last.length >= 2 ? [last[0], last[1]] : null;
+}
+
+function elevationCursorCollection(
+  route: RoutePreview | null,
+  distanceMeters: number | null
+) {
+  const coordinate = routeCoordinateAtDistance(route, distanceMeters);
+  return coordinate
+    ? {
+        type: "Feature" as const,
+        properties: {},
+        geometry: { type: "Point" as const, coordinates: coordinate }
+      }
+    : { type: "FeatureCollection" as const, features: [] };
+}
+
+function createRouteDirectionArrow(): ImageData {
+  const canvas = document.createElement("canvas");
+  canvas.width = 32;
+  canvas.height = 32;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("A route direction marker could not be created.");
+  context.fillStyle = "#285bc7";
+  context.strokeStyle = "#ffffff";
+  context.lineWidth = 2;
+  context.lineJoin = "round";
+  context.beginPath();
+  context.moveTo(27, 16);
+  context.lineTo(5, 5);
+  context.lineTo(5, 12);
+  context.lineTo(17, 16);
+  context.lineTo(5, 20);
+  context.lineTo(5, 27);
+  context.closePath();
+  context.fill();
+  context.stroke();
+  return context.getImageData(0, 0, canvas.width, canvas.height);
+}
+
 interface TrailMapProps {
+  unitSystem: UnitSystem;
   waypoints: WaypointInput[];
   selectedTrails: TrailSelection[];
   route: RoutePreview | null;
+  elevationDistanceMeters: number | null;
   drawingTrail: boolean;
   draftTrailCoordinates: Coordinate[];
   trailRevision: number;
@@ -62,13 +230,15 @@ interface TrailMapProps {
   onToggleTrail: (trail: TrailSelection) => void;
   loadTrails: (bounds: [number, number, number, number]) => Promise<TrailFeatureCollection>;
   onMapError: (message: string) => void;
-  onMapCaptureReady: (capture: (() => string | null) | null) => void;
+  onMapCaptureReady: (capture: (() => Promise<string | null>) | null) => void;
 }
 
 export function TrailMap({
+  unitSystem,
   waypoints,
   selectedTrails,
   route,
+  elevationDistanceMeters,
   drawingTrail,
   draftTrailCoordinates,
   trailRevision,
@@ -87,9 +257,12 @@ export function TrailMap({
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const markersRef = useRef<Map<string, Marker>>(new Map());
+  const waypointsRef = useRef(waypoints);
+  const unitSystemRef = useRef(unitSystem);
   const selectedTrailIdsRef = useRef(new Set<string>());
   const drawingTrailRef = useRef(drawingTrail);
   const routeRef = useRef(route);
+  const elevationDistanceRef = useRef(elevationDistanceMeters);
   const draftTrailRef = useRef(draftTrailCoordinates);
   const callbacksRef = useRef({
     onAddWaypoint,
@@ -130,7 +303,25 @@ export function TrailMap({
     source?.setData(route
       ? { type: "Feature", properties: {}, geometry: route.geometry }
       : { type: "FeatureCollection", features: [] });
+    const cursorSource = map.getSource("elevation-cursor") as GeoJSONSource | undefined;
+    cursorSource?.setData(elevationCursorCollection(route, elevationDistanceRef.current));
   }, [route]);
+
+  useEffect(() => {
+    elevationDistanceRef.current = elevationDistanceMeters;
+    const map = mapRef.current;
+    if (!map?.isStyleLoaded()) return;
+    const source = map.getSource("elevation-cursor") as GeoJSONSource | undefined;
+    source?.setData(elevationCursorCollection(routeRef.current, elevationDistanceMeters));
+  }, [elevationDistanceMeters]);
+
+  useEffect(() => {
+    waypointsRef.current = waypoints;
+  }, [waypoints]);
+
+  useEffect(() => {
+    unitSystemRef.current = unitSystem;
+  }, [unitSystem]);
 
   useEffect(() => {
     drawingTrailRef.current = drawingTrail;
@@ -151,6 +342,8 @@ export function TrailMap({
           }
         }
       : { type: "FeatureCollection", features: [] });
+    const pointSource = map.getSource("trail-draft-points") as GeoJSONSource | undefined;
+    pointSource?.setData(draftTrailPointCollection(draftTrailCoordinates));
   }, [draftTrailCoordinates]);
 
   useEffect(() => {
@@ -185,29 +378,101 @@ export function TrailMap({
     });
     map.addControl(new maplibregl.NavigationControl(), "top-right");
     mapRef.current = map;
-    callbacksRef.current.onMapCaptureReady(() => {
+    callbacksRef.current.onMapCaptureReady(async () => {
       const currentMap = mapRef.current;
-      if (!currentMap?.isStyleLoaded()) return null;
+      const currentRoute = routeRef.current;
+      if (!currentMap?.isStyleLoaded() || !currentRoute) return null;
+
+      const originalCamera = {
+        center: currentMap.getCenter(),
+        zoom: currentMap.getZoom(),
+        bearing: currentMap.getBearing(),
+        pitch: currentMap.getPitch()
+      };
+      const coordinates = currentRoute.geometry.coordinates;
+      const bounds = new maplibregl.LngLatBounds();
+      coordinates.forEach(([longitude, latitude]) => {
+        bounds.extend(new maplibregl.LngLat(longitude, latitude));
+      });
+      waypointsRef.current.forEach((waypoint) => {
+        bounds.extend(new maplibregl.LngLat(waypoint.longitude, waypoint.latitude));
+      });
+
       try {
-        const mapCanvas = currentMap.getCanvas();
-        const printCanvas = document.createElement("canvas");
-        printCanvas.width = mapCanvas.width;
-        printCanvas.height = mapCanvas.height;
-        const context = printCanvas.getContext("2d");
-        if (!context) throw new Error("A print canvas could not be created.");
-        const systemPrefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-        const darkStandardStyle =
-          basemapRef.current === "standard" &&
-          systemPrefersDark &&
-          getMapStyle("standard", true) !== lightMapStyle;
-        context.filter = darkStandardStyle ? "grayscale(1) invert(1)" : "none";
-        context.drawImage(mapCanvas, 0, 0);
-        return printCanvas.toDataURL("image/png");
-      } catch {
-        callbacksRef.current.onMapError(
-          "The map image could not be captured. Check that the selected map style allows image export."
-        );
-        return null;
+        const image = await new Promise<string | null>((resolve) => {
+          let settled = false;
+          let timeout = 0;
+          const captureWhenIdle = () => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timeout);
+            currentMap.off("idle", captureWhenIdle);
+            try {
+              const mapCanvas = currentMap.getCanvas();
+              const printCanvas = document.createElement("canvas");
+              printCanvas.width = mapCanvas.width;
+              printCanvas.height = mapCanvas.height;
+              const context = printCanvas.getContext("2d");
+              if (!context) throw new Error("A print canvas could not be created.");
+              const systemPrefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+              const darkStandardStyle =
+                basemapRef.current === "standard" &&
+                systemPrefersDark &&
+                getMapStyle("standard", true) !== lightMapStyle;
+              context.filter = darkStandardStyle ? "grayscale(1) invert(1)" : "none";
+              context.drawImage(mapCanvas, 0, 0);
+              context.filter = "none";
+              const pixelRatio = mapCanvas.width / currentMap.getContainer().clientWidth;
+              waypointsRef.current.forEach((waypoint, index) => {
+                const point = currentMap.project([waypoint.longitude, waypoint.latitude]);
+                const x = point.x * pixelRatio;
+                const y = point.y * pixelRatio;
+                const radius = 13 * pixelRatio;
+                context.beginPath();
+                context.arc(x, y, radius, 0, Math.PI * 2);
+                context.fillStyle = "#176b4b";
+                context.fill();
+                context.lineWidth = 3 * pixelRatio;
+                context.strokeStyle = "#ffffff";
+                context.stroke();
+                context.fillStyle = "#ffffff";
+                context.font = `700 ${12 * pixelRatio}px sans-serif`;
+                context.textAlign = "center";
+                context.textBaseline = "middle";
+                context.fillText(String(index + 1), x, y);
+              });
+              drawPrintMapDecorations(context, mapCanvas, currentMap, unitSystemRef.current);
+              resolve(printCanvas.toDataURL("image/png"));
+            } catch {
+              callbacksRef.current.onMapError(
+                "The map image could not be captured. Check that the selected map style allows image export."
+              );
+              resolve(null);
+            }
+          };
+          timeout = window.setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            currentMap.off("idle", captureWhenIdle);
+            callbacksRef.current.onMapError(
+              "The map did not finish loading for the print view. Wait a moment and try again."
+            );
+            resolve(null);
+          }, 10_000);
+          currentMap.once("idle", captureWhenIdle);
+          currentMap.fitBounds(bounds, { padding: 48, maxZoom: 14, duration: 0 });
+          const center = currentMap.getCenter();
+          const cameraUnchanged =
+            Math.abs(center.lat - originalCamera.center.lat) < 0.000001 &&
+            Math.abs(center.lng - originalCamera.center.lng) < 0.000001 &&
+            Math.abs(currentMap.getZoom() - originalCamera.zoom) < 0.0001 &&
+            Math.abs(currentMap.getBearing() - originalCamera.bearing) < 0.0001 &&
+            Math.abs(currentMap.getPitch() - originalCamera.pitch) < 0.0001;
+          if (cameraUnchanged) window.requestAnimationFrame(captureWhenIdle);
+        });
+        return image;
+      } finally {
+        currentMap.jumpTo(originalCamera);
       }
     });
 
@@ -252,6 +517,10 @@ export function TrailMap({
           ? { type: "Feature", properties: {}, geometry: routeRef.current.geometry }
           : { type: "FeatureCollection", features: [] }
       });
+      map.addSource("elevation-cursor", {
+        type: "geojson",
+        data: elevationCursorCollection(routeRef.current, elevationDistanceRef.current)
+      });
       map.addSource("trail-draft", {
         type: "geojson",
         data: draftTrailRef.current.length >= 2
@@ -264,6 +533,10 @@ export function TrailMap({
               }
             }
           : { type: "FeatureCollection", features: [] }
+      });
+      map.addSource("trail-draft-points", {
+        type: "geojson",
+        data: draftTrailPointCollection(draftTrailRef.current)
       });
       map.addLayer({
         id: "trails-line",
@@ -290,6 +563,35 @@ export function TrailMap({
           "line-opacity": 0.95
         }
       });
+      if (!map.hasImage("route-direction-arrow")) {
+        map.addImage("route-direction-arrow", createRouteDirectionArrow(), { pixelRatio: 2 });
+      }
+      map.addLayer({
+        id: "planned-route-direction-arrows",
+        type: "symbol",
+        source: "planned-route",
+        layout: {
+          "symbol-placement": "line",
+          "symbol-spacing": 120,
+          "icon-image": "route-direction-arrow",
+          "icon-size": 0.8,
+          "icon-rotation-alignment": "map",
+          "icon-keep-upright": false,
+          "icon-allow-overlap": true,
+          "icon-ignore-placement": true
+        }
+      });
+      map.addLayer({
+        id: "elevation-cursor",
+        type: "circle",
+        source: "elevation-cursor",
+        paint: {
+          "circle-radius": 8,
+          "circle-color": "#e69548",
+          "circle-stroke-color": "#ffffff",
+          "circle-stroke-width": 2
+        }
+      });
       map.addLayer({
         id: "trail-draft-line",
         type: "line",
@@ -298,6 +600,17 @@ export function TrailMap({
           "line-color": "#e69548",
           "line-width": 4,
           "line-dasharray": [2, 1]
+        }
+      });
+      map.addLayer({
+        id: "trail-draft-points",
+        type: "circle",
+        source: "trail-draft-points",
+        paint: {
+          "circle-radius": 6,
+          "circle-color": "#e69548",
+          "circle-stroke-color": "#ffffff",
+          "circle-stroke-width": 2
         }
       });
       void refreshTrails();
@@ -386,7 +699,7 @@ export function TrailMap({
         const label = document.createElement("span");
         label.textContent = String(index + 1);
         element.append(label);
-        marker = new maplibregl.Marker({ element, draggable: true })
+        marker = new maplibregl.Marker({ element, draggable: !drawingTrail })
           .setLngLat([waypoint.longitude, waypoint.latitude])
           .addTo(map);
         marker.on("dragend", () => {
@@ -401,11 +714,12 @@ export function TrailMap({
         markersRef.current.set(waypoint.id, marker);
       } else {
         marker.setLngLat([waypoint.longitude, waypoint.latitude]);
+        marker.setDraggable(!drawingTrail);
         const label = marker.getElement().querySelector("span");
         if (label) label.textContent = String(index + 1);
       }
     });
-  }, [waypoints]);
+  }, [drawingTrail, waypoints]);
 
   const goToPlace = (place: PlaceSearchResult) => {
     mapRef.current?.flyTo({
@@ -434,6 +748,7 @@ export function TrailMap({
     <>
       <div className="map-canvas" ref={containerRef} aria-label="Interactive hiking map" />
       <PlaceSearch
+        canAddWaypoint={!drawingTrail}
         onGoToPlace={goToPlace}
         onAddWaypoint={onAddPlaceWaypoint}
       />

@@ -19,7 +19,8 @@ async function encryptLegacyPrivatePlans(): Promise<void> {
       `SELECT id, name, owner_token_hash,
               ST_AsGeoJSON(route_geom)::json AS route_geometry,
               route_distance_m, route_duration_s, route_ascent_m, route_descent_m,
-              elevation_profile, route_provider, route_warnings, route_instructions
+              elevation_profile, route_provider, route_warnings, route_instructions,
+              route_is_loop
        FROM plans
        WHERE NOT is_public AND private_payload_ciphertext IS NULL
        FOR UPDATE`
@@ -61,6 +62,7 @@ async function encryptLegacyPrivatePlans(): Promise<void> {
             instructions: plan.route_instructions ?? [],
             warnings: plan.route_warnings ?? [],
             trailCoveragePercent: null,
+            isLoop: Boolean(plan.route_is_loop),
             provider: plan.route_provider ?? "Unknown"
           }
         : null;
@@ -85,7 +87,7 @@ async function encryptLegacyPrivatePlans(): Promise<void> {
          SET name = 'Private plan', route_geom = NULL, route_distance_m = NULL,
              route_duration_s = NULL, route_ascent_m = NULL, route_descent_m = NULL,
              elevation_profile = NULL, route_provider = NULL, route_warnings = NULL,
-             route_instructions = NULL,
+             route_instructions = NULL, route_is_loop = false,
              private_payload_ciphertext = $1
          WHERE id = $2`,
         [encrypted, plan.id]

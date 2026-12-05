@@ -5,6 +5,8 @@ export const coordinateSchema = z.object({
   longitude: z.number().min(-180).max(180)
 });
 
+export const routeRoadPreferenceSchema = z.enum(["paths", "local_roads", "highways"]);
+
 const lineCoordinateSchema = z.tuple([
   z.number().min(-180).max(180),
   z.number().min(-90).max(90)
@@ -12,8 +14,20 @@ const lineCoordinateSchema = z.tuple([
 
 export const routePreviewSchema = z.object({
   stops: z.array(coordinateSchema).min(2).max(25),
-  maxHikingDifficulty: z.number().int().min(0).max(6).default(6),
+  roadPreference: routeRoadPreferenceSchema.default("paths"),
+  loop: z.boolean().default(false),
   trailIds: z.array(z.string().uuid()).max(100).default([])
+}).superRefine((route, context) => {
+  const first = route.stops[0];
+  const last = route.stops.at(-1);
+  const alreadyClosed = first?.latitude === last?.latitude && first?.longitude === last?.longitude;
+  if (route.loop && route.stops.length > 24 && !alreadyClosed) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["stops"],
+      message: "Loop routes support up to 24 planned waypoints."
+    });
+  }
 });
 
 export const trailInputSchema = z.object({
@@ -48,6 +62,7 @@ export const routePreviewResultSchema = z.object({
   })).max(1000).default([]),
   warnings: z.array(z.string().max(250)).max(26).default([]),
   trailCoveragePercent: z.number().int().min(0).max(100).nullable().default(null),
+  isLoop: z.boolean().default(false),
   provider: z.string().min(1)
 });
 
@@ -76,6 +91,7 @@ export const hikeLogInputSchema = z.object({
 });
 
 export type Coordinate = z.infer<typeof coordinateSchema>;
+export type RouteRoadPreference = z.infer<typeof routeRoadPreferenceSchema>;
 export type WaypointInput = z.infer<typeof waypointInputSchema>;
 export type PlanInput = z.infer<typeof planInputSchema>;
 export type HikeLogInput = z.infer<typeof hikeLogInputSchema>;
@@ -128,6 +144,7 @@ export interface RoutePreview {
   instructions: RouteInstruction[];
   warnings: string[];
   trailCoveragePercent: number | null;
+  isLoop: boolean;
   provider: string;
 }
 

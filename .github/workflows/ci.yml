@@ -33,7 +33,23 @@ jobs:
       - name: Build OSM importer image
         if: matrix.node-version == 22
         run: docker compose --profile import build osm-trail-importer
+      - name: Test OSM importer behavior
+        if: matrix.node-version == 22
+        run: docker compose --profile import run --rm --no-deps --entrypoint python osm-trail-importer -m unittest discover -s /app/tests -v
       - run: npm run build
+
+  web-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:web
 
   database-integration:
     runs-on: ubuntu-latest

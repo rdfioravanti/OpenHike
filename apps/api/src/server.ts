@@ -683,6 +683,7 @@ app.get<{ Params: { id: string } }>("/api/plans/:id", {
             route_descent_m AS "routeDescentMeters",
             route_trail_coverage_percent AS "routeTrailCoveragePercent",
             elevation_profile AS "elevationProfile", route_provider AS "routeProvider",
+            route_is_loop AS "routeIsLoop",
             route_warnings AS "routeWarnings",
             route_instructions AS "routeInstructions",
             private_payload_ciphertext AS "privatePayloadCiphertext"
@@ -725,7 +726,8 @@ app.get<{ Params: { id: string } }>("/api/plans/:id", {
         ? {
             ...privateData.route,
             instructions: privateData.route.instructions ?? [],
-            trailCoveragePercent: privateData.route.trailCoveragePercent ?? null
+            trailCoveragePercent: privateData.route.trailCoveragePercent ?? null,
+            isLoop: Boolean(privateData.route.isLoop)
           }
         : null,
       waypoints: privateData.waypoints
@@ -776,6 +778,7 @@ app.get<{ Params: { id: string } }>("/api/plans/:id", {
           trailCoveragePercent: plan.routeTrailCoveragePercent === null
             ? null
             : Number(plan.routeTrailCoveragePercent),
+          isLoop: Boolean(plan.routeIsLoop),
           provider: plan.routeProvider
         }
       : null,
@@ -818,10 +821,11 @@ app.post<{ Body: unknown }>("/api/plans", {
       `INSERT INTO plans
         (id, name, is_public, owner_token_hash, route_geom, route_distance_m,
          route_duration_s, route_ascent_m, route_descent_m, elevation_profile, route_provider,
-         route_warnings, route_trail_coverage_percent, route_instructions, private_payload_ciphertext)
+         route_warnings, route_trail_coverage_percent, route_instructions, route_is_loop,
+         private_payload_ciphertext)
        VALUES ($1, $2, $3, $4,
          CASE WHEN $5::text IS NULL THEN NULL ELSE ST_SetSRID(ST_GeomFromGeoJSON($5::text), 4326) END,
-         $6, $7, $8, $9, $10::jsonb, $11, $12::jsonb, $13, $14::jsonb, $15)`,
+         $6, $7, $8, $9, $10::jsonb, $11, $12::jsonb, $13, $14::jsonb, $15, $16)`,
       [
         planId,
         parsed.data.isPublic ? parsed.data.name : "Private plan",
@@ -837,6 +841,7 @@ app.post<{ Body: unknown }>("/api/plans", {
         route ? JSON.stringify(route.warnings) : null,
         route?.trailCoveragePercent ?? null,
         route ? JSON.stringify(route.instructions) : null,
+        route?.isLoop ?? false,
         encryptedPrivatePlan
       ]
     );
@@ -907,8 +912,9 @@ app.put<{ Params: { id: string }; Body: unknown }>("/api/plans/:id", {
            route_distance_m = $4, route_duration_s = $5, route_ascent_m = $6,
            route_descent_m = $7, elevation_profile = $8::jsonb, route_provider = $9,
            route_warnings = $10::jsonb, route_trail_coverage_percent = $11,
-           route_instructions = $12::jsonb, private_payload_ciphertext = $13
-       WHERE id = $14 AND owner_token_hash = $15`,
+           route_instructions = $12::jsonb, route_is_loop = $13,
+           private_payload_ciphertext = $14
+       WHERE id = $15 AND owner_token_hash = $16`,
       [
         parsed.data.isPublic ? parsed.data.name : "Private plan",
         parsed.data.isPublic,
@@ -922,6 +928,7 @@ app.put<{ Params: { id: string }; Body: unknown }>("/api/plans/:id", {
         route ? JSON.stringify(route.warnings) : null,
         route?.trailCoveragePercent ?? null,
         route ? JSON.stringify(route.instructions) : null,
+        route?.isLoop ?? false,
         encryptedPrivatePlan,
         request.params.id,
         ownerHash

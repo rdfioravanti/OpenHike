@@ -1,0 +1,20 @@
+services:
+  db:
+    image: postgis/postgis:16-3.5-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-openhike}
+      POSTGRES_USER: ${POSTGRES_USER:-openhike}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-openhike_dev_only}
+    ports:
+      - "5432:5432"
+    volumes:
+      - openhike-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-openhike} -d ${POSTGRES_DB:-openhike}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  openhike-db:

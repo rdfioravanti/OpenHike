@@ -1,0 +1,23 @@
+{
+  "name": "openhike",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/api",
+    "apps/web",
+    "packages/shared"
+  ],
+  "scripts": {
+    "dev": "npm run build --workspace=@openhike/shared && concurrently -k -n api,web \"npm run dev --workspace=@openhike/api\" \"npm run dev --workspace=@openhike/web\"",
+    "build": "npm run build --workspace=@openhike/shared && npm run build --workspace=@openhike/api && npm run build --workspace=@openhike/web",
+    "db:migrate": "npm run db:migrate --workspace=@openhike/api",
+    "test:integration": "node --test apps/api/test/integration.test.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

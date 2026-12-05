@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { after, before, test } from "node:test";
 import "dotenv/config";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import pg from "pg";
+import { databaseConnectionOptions } from "../dist/db/ssl.js";
 
 const port = Number(process.env.API_PORT ?? 3101);
 const baseUrl = `http://127.0.0.1:${port}`;
@@ -12,15 +16,73 @@ const databaseUrl = process.env.DATABASE_URL;
 const ownerToken = `${randomUUID()}${randomUUID()}`;
 const ownerTokenHash = createHash("sha256").update(ownerToken).digest("hex");
 const trailId = randomUUID();
+const routeTrailId = randomUUID();
+const editorToken = "integration-editor-token-long-enough-123";
+const createdTrailIds = [];
+const createdUserIds = [];
+const today = new Date().toISOString().slice(0, 10);
 const db = databaseUrl ? new pg.Pool({ connectionString: databaseUrl }) : null;
 let apiProcess;
+let providerServer;
+let providerBaseUrl;
 let apiOutput = "";
+let valhallaRouteVerified = false;
+let valhallaHeightVerified = false;
+let lastValhallaDifficulty = null;
+let signingKey;
+let signingJwk;
+
+function encodePolyline6(coordinates) {
+  let previousLatitude = 0;
+  let previousLongitude = 0;
+  let encoded = "";
+  const encodeDelta = (delta) => {
+    let value = delta < 0 ? ~(delta << 1) : delta << 1;
+    while (value >= 0x20) {
+      encoded += String.fromCharCode((0x20 | (value & 0x1f)) + 63);
+      value >>= 5;
+    }
+    encoded += String.fromCharCode(value + 63);
+  };
+
+  for (const [longitude, latitude] of coordinates) {
+    const scaledLatitude = Math.round(latitude * 1_000_000);
+    const scaledLongitude = Math.round(longitude * 1_000_000);
+    encodeDelta(scaledLatitude - previousLatitude);
+    encodeDelta(scaledLongitude - previousLongitude);
+    previousLatitude = scaledLatitude;
+    previousLongitude = scaledLongitude;
+  }
+  return encoded;
+}
+
+async function readJsonBody(incoming) {
+  const chunks = [];
+  for await (const chunk of incoming) chunks.push(chunk);
+  return JSON.parse(Buffer.concat(chunks).toString());
+}
 
 function request(path, { token, ...options } = {}) {
   const headers = new Headers(options.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (options.body) headers.set("Content-Type", "application/json");
   return fetch(`${baseUrl}${path}`, { ...options, headers });
+}
+
+async function issueAccessToken(subject, audience = "openhike-api") {
+  assert.ok(signingKey);
+  return new SignJWT({
+    email: "integration@example.test",
+    email_verified: true,
+    name: "Integration Hiker"
+  })
+    .setProtectedHeader({ alg: "RS256", kid: "openhike-test-key", typ: "JWT" })
+    .setIssuer(providerBaseUrl)
+    .setAudience(audience)
+    .setSubject(subject)
+    .setIssuedAt()
+    .setExpirationTime("5m")
+    .sign(signingKey);
 }
 
 async function waitForApi() {
@@ -41,6 +103,24 @@ async function waitForApi() {
   throw new Error(`API did not become healthy in time.\n${apiOutput}`);
 }
 
+test("database URL options cannot weaken required TLS verification", () => {
+  const options = databaseConnectionOptions(
+    "postgres://openhike:secret@localhost:5432/openhike?sslmode=disable&sslrootcert=%2Ftmp%2Fattacker.pem",
+    "verify-full"
+  );
+  const connectionUrl = new URL(options.connectionString);
+  assert.equal(connectionUrl.searchParams.has("sslmode"), false);
+  assert.equal(connectionUrl.searchParams.has("sslrootcert"), false);
+  assert.deepEqual(options.ssl, { rejectUnauthorized: true });
+
+  const insecure = databaseConnectionOptions(
+    "postgres://openhike:secret@localhost:5432/openhike?sslmode=no-verify",
+    "verify-full"
+  );
+  assert.deepEqual(insecure.ssl, { rejectUnauthorized: true });
+  assert.equal(new URL(insecure.connectionString).searchParams.has("sslmode"), false);
+});
+
 before(async () => {
   assert.ok(databaseUrl, "DATABASE_URL is required for API integration tests.");
   assert.ok(db, "Database test pool was not initialized.");
@@ -51,6 +131,126 @@ before(async () => {
              ST_Multi(ST_GeomFromText('LINESTRING(-71 42, -71.01 42.01)', 4326)))`,
     [trailId]
   );
+  await db.query(
+    `INSERT INTO trails (id, name, description, difficulty, source, source_url, source_license, geom)
+     VALUES ($1, 'Route Coverage Fixture', 'Route comparison fixture', 'easy', 'integration-test',
+             NULL, 'CC0-1.0',
+             ST_Multi(ST_GeomFromText('LINESTRING(0 0, 0.01 0)', 4326)))`,
+    [routeTrailId]
+  );
+
+  const generatedKeys = await generateKeyPair("RS256");
+  signingKey = generatedKeys.privateKey;
+  signingJwk = await exportJWK(generatedKeys.publicKey);
+  Object.assign(signingJwk, {
+    kid: "openhike-test-key",
+    use: "sig",
+    alg: "RS256"
+  });
+
+  providerServer = createServer(async (incoming, outgoing) => {
+    if (incoming.method === "GET" && incoming.url === "/.well-known/openid-configuration") {
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({
+        issuer: providerBaseUrl,
+        jwks_uri: `${providerBaseUrl}/jwks`
+      }));
+      return;
+    }
+    if (incoming.method === "GET" && incoming.url === "/jwks") {
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({ keys: [signingJwk] }));
+      return;
+    }
+    if (incoming.method === "GET" && incoming.url === "/status") {
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({ status: "ready" }));
+      return;
+    }
+    if (incoming.method === "GET" && incoming.url?.startsWith("/v1/search?")) {
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({
+        results: [{
+          id: 123,
+          name: "Mount Example",
+          latitude: 42.1,
+          longitude: -71.2,
+          country: "United States",
+          country_code: "US",
+          admin1: "Massachusetts",
+          feature_code: "MT"
+        }]
+      }));
+      return;
+    }
+    if (incoming.method === "POST" && incoming.url === "/route") {
+      const body = await readJsonBody(incoming);
+      lastValhallaDifficulty = body.costing_options?.pedestrian?.max_hiking_difficulty;
+      valhallaRouteVerified = body.costing === "pedestrian" &&
+        body.shape_format === "polyline6" && body.locations.length === 2 &&
+        body.locations.every((location) => location.radius === 500) &&
+        body.costing_options?.pedestrian?.max_hiking_difficulty === 6;
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({
+        trip: {
+          summary: { length: 1.112, time: 240 },
+          locations: [
+            { lat: 0, lon: 0 },
+            { lat: 0, lon: 0.01 }
+          ],
+          legs: [{
+            shape: encodePolyline6([[0, 0], [0.01, 0]]),
+            maneuvers: [{
+              instruction: "Walk along Example Trail.",
+              length: 1.112,
+              time: 240
+            }]
+          }]
+        }
+      }));
+      return;
+    }
+    if (incoming.method === "POST" && incoming.url === "/height") {
+      const body = await readJsonBody(incoming);
+      valhallaHeightVerified = body.range === true &&
+        body.resample_distance === 100 && body.shape.length >= 2;
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({
+        range_height: [[0, 100], [1112, 145]]
+      }));
+      return;
+    }
+    if (incoming.method === "GET" && incoming.url?.startsWith("/v1/forecast?")) {
+      const hours = Array.from({ length: 24 }, (_, hour) =>
+        `${today}T${String(hour).padStart(2, "0")}:00`
+      );
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.end(JSON.stringify({
+        timezone: "UTC",
+        daily: {
+          time: [today],
+          sunrise: [`${today}T06:05`],
+          sunset: [`${today}T19:45`]
+        },
+        hourly: {
+          time: hours,
+          temperature_2m: hours.map(() => 18),
+          apparent_temperature: hours.map(() => 17),
+          precipitation_probability: hours.map(() => 20),
+          precipitation: hours.map(() => 0.1),
+          wind_speed_10m: hours.map(() => 12),
+          weather_code: hours.map(() => 2)
+        }
+      }));
+      return;
+    }
+    outgoing.writeHead(404);
+    outgoing.end();
+  });
+  await new Promise((resolve) => providerServer.listen(0, "127.0.0.1", resolve));
+  const providerAddress = providerServer.address();
+  assert.ok(providerAddress && typeof providerAddress !== "string");
+  providerBaseUrl = `http://127.0.0.1:${providerAddress.port}`;
 
   apiProcess = spawn(
     process.execPath,
@@ -60,7 +260,17 @@ before(async () => {
       env: {
         ...process.env,
         API_PORT: String(port),
-        WEB_ORIGIN: process.env.WEB_ORIGIN ?? "http://localhost:5173"
+        NODE_ENV: "test",
+        WEB_ORIGIN: process.env.WEB_ORIGIN ?? "http://localhost:5173",
+        TRAIL_EDITOR_TOKEN: editorToken,
+        ROUTING_PROVIDER: "valhalla",
+        VALHALLA_API_BASE_URL: providerBaseUrl,
+        VALHALLA_TILE_URL: "https://routing.test/region.osm.pbf",
+        OIDC_ISSUER_URL: providerBaseUrl,
+        OIDC_AUDIENCE: "openhike-api",
+        USER_DATA_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
+        WEATHER_API_BASE_URL: `${providerBaseUrl}/v1/forecast`,
+        GEOCODING_API_BASE_URL: `${providerBaseUrl}/v1/search`
       },
       stdio: ["ignore", "pipe", "pipe"]
     }
@@ -74,6 +284,13 @@ after(async () => {
   if (db) {
     await db.query("DELETE FROM plans WHERE owner_token_hash = $1", [ownerTokenHash]);
     await db.query("DELETE FROM trails WHERE id = $1", [trailId]);
+    await db.query("DELETE FROM trails WHERE id = $1", [routeTrailId]);
+    if (createdTrailIds.length) {
+      await db.query("DELETE FROM trails WHERE id = ANY($1::uuid[])", [createdTrailIds]);
+    }
+    if (createdUserIds.length) {
+      await db.query("DELETE FROM app_users WHERE id = ANY($1::uuid[])", [createdUserIds]);
+    }
     await db.end();
   }
   if (apiProcess && apiProcess.exitCode === null) {
@@ -83,12 +300,21 @@ after(async () => {
       delay(5_000)
     ]);
   }
+  if (providerServer?.listening) {
+    await new Promise((resolve, reject) => providerServer.close((error) =>
+      error ? reject(error) : resolve()
+    ));
+  }
 });
 
 test("API validates requests and persists trails and shareable plans", async () => {
   const health = await request("/healthz");
   assert.equal(health.status, 200);
+  assert.equal(health.headers.get("x-content-type-options"), "nosniff");
   assert.deepEqual(await health.json(), { status: "ok", database: "ok" });
+
+  const apiStatus = await request("/api/status");
+  assert.equal((await apiStatus.json()).routing.ready, true);
 
   const unauthorized = await request("/api/plans");
   assert.equal(unauthorized.status, 401);
@@ -102,13 +328,246 @@ test("API validates requests and persists trails and shareable plans", async () 
   const trail = trails.features.find((feature) => feature.id === trailId);
   assert.ok(trail, "the spatial query should return the matching trail");
   assert.equal(trail.properties.sourceLicense, "CC0-1.0");
+  assert.equal(trail.properties.accessNotice, null);
   assert.equal(trail.geometry.type, "MultiLineString");
+  const filteredTrailsResponse = await request(
+    "/api/trails?bbox=-72,41,-70,43&query=Integration&difficulty=easy&access=unknown&maxDistanceMeters=5000"
+  );
+  assert.equal(filteredTrailsResponse.status, 200);
+  assert.deepEqual(
+    (await filteredTrailsResponse.json()).features.map((feature) => feature.id),
+    [trailId]
+  );
+  assert.equal((await request("/api/trails?difficulty=impossible")).status, 400);
+
+  const placeSearch = await request("/api/geocoding/search?q=Mount%20Example");
+  assert.equal(placeSearch.status, 200);
+  const places = await placeSearch.json();
+  assert.equal(places.results[0].name, "Mount Example");
+  assert.equal(places.results[0].region, "Massachusetts");
+  assert.equal((await request("/api/geocoding/search?q=x")).status, 400);
+
+  const trailInput = {
+    name: "Editor-created trail",
+    description: "A hand-drawn integration fixture",
+    difficulty: "moderate",
+    surface: "Dirt",
+    access: "public",
+    accessNotice: "Seasonal access; verify before travel.",
+    sourceUrl: null,
+    sourceLicense: "CC-BY-4.0",
+    coordinates: [[-71.1, 42.1], [-71.11, 42.11]]
+  };
+  const deniedTrail = await request("/api/trails", {
+    method: "POST",
+    body: JSON.stringify(trailInput)
+  });
+  assert.equal(deniedTrail.status, 401);
+  const createTrail = await request("/api/trails", {
+    method: "POST",
+    token: editorToken,
+    body: JSON.stringify(trailInput)
+  });
+  assert.equal(createTrail.status, 201);
+  const createdTrail = await createTrail.json();
+  createdTrailIds.push(createdTrail.id);
+  const createdTrailSearch = await request("/api/trails?query=Editor-created");
+  const createdTrailFeature = (await createdTrailSearch.json()).features
+    .find((feature) => feature.id === createdTrail.id);
+  assert.equal(createdTrailFeature.properties.accessNotice, "Seasonal access; verify before travel.");
+
+  const routeResponse = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      trailIds: [routeTrailId]
+    })
+  });
+  assert.equal(routeResponse.status, 200);
+  const route = await routeResponse.json();
+  assert.equal(route.provider, "Valhalla / OpenStreetMap");
+  assert.equal(route.distanceMeters, 1112);
+  assert.equal(route.ascentMeters, 45);
+  assert.equal(route.descentMeters, 0);
+  assert.equal(route.elevationProfile.length, 2);
+  assert.deepEqual(route.instructions, [{
+    instruction: "Walk along Example Trail.",
+    distanceMeters: 1112,
+    durationSeconds: 240
+  }]);
+  assert.deepEqual(route.geometry.coordinates, [[0, 0], [0.01, 0]]);
+  assert.ok(valhallaRouteVerified, "the API must request pedestrian routing from Valhalla");
+  assert.ok(valhallaHeightVerified, "the API must request an elevation profile from Valhalla");
+  assert.deepEqual(route.warnings, []);
+  assert.equal(route.trailCoveragePercent, 100);
+
+  const difficultyPreference = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      maxHikingDifficulty: 2
+    })
+  });
+  assert.equal(difficultyPreference.status, 200);
+  assert.equal(lastValhallaDifficulty, 2);
+
+  const lowTrailCoverage = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      trailIds: [trailId]
+    })
+  });
+  const lowTrailCoverageResult = await lowTrailCoverage.json();
+  assert.equal(lowTrailCoverageResult.trailCoveragePercent, 0);
+  assert.match(lowTrailCoverageResult.warnings[0], /not constrained to selected trails/);
+
+  const snapWarningResponse = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0.002, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ]
+    })
+  });
+  assert.equal(snapWarningResponse.status, 200);
+  assert.match((await snapWarningResponse.json()).warnings[0], /Waypoint 1 snapped about 222 m/);
+
+  const invalidRoute = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({ stops: [{ latitude: 200, longitude: 0 }] })
+  });
+  assert.equal(invalidRoute.status, 400);
+
+  const invalidWeatherDate = await request(
+    "/api/weather?latitude=42&longitude=-71&date=2026-02-31"
+  );
+  assert.equal(invalidWeatherDate.status, 400);
+
+  const weatherResponse = await request(
+    `/api/weather?latitude=42&longitude=-71&date=${today}&time=08%3A30`
+  );
+  assert.equal(weatherResponse.status, 200);
+  const weather = await weatherResponse.json();
+  assert.equal(weather.temperatureCelsius, 18);
+  assert.equal(weather.weatherCode, 2);
+  assert.equal(weather.forecastTime, "08:00");
+  assert.equal(weather.sunriseTime, "06:05");
+  assert.equal(weather.sunsetTime, "19:45");
+  assert.equal((await request(`/api/weather?latitude=42&longitude=-71&date=${today}&time=25%3A00`)).status, 400);
+
+  const accessToken = await issueAccessToken("integration-user");
+  const accountResponse = await request("/api/auth/me", { token: accessToken });
+  assert.equal(accountResponse.status, 200);
+  const account = await accountResponse.json();
+  createdUserIds.push(account.id);
+  assert.equal(account.email, "integration@example.test");
+  assert.equal(account.displayName, "Integration Hiker");
+  assert.equal(accountResponse.headers.get("cache-control"), "no-store");
+  const storedAccountData = await db.query(
+    "SELECT email_ciphertext, display_name_ciphertext FROM app_users WHERE id = $1",
+    [account.id]
+  );
+  assert.equal(storedAccountData.rows[0].email_ciphertext.includes("integration@example.test"), false);
+  assert.equal(storedAccountData.rows[0].display_name_ciphertext.includes("Integration Hiker"), false);
+  const wrongAudience = await request("/api/auth/me", {
+    token: await issueAccessToken("wrong-audience", "other-api")
+  });
+  assert.equal(wrongAudience.status, 401);
+
+  const gpx = `<?xml version="1.0"?><gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg><trkpt lat="42" lon="-71"></trkpt><trkpt lat="42.01" lon="-71.01"></trkpt></trkseg></trk></gpx>`;
+  const createLogEntry = await request("/api/logbook", {
+    method: "POST",
+    token: accessToken,
+    body: JSON.stringify({
+      name: "Private test hike",
+      hikedOn: today,
+      distanceMeters: 1200,
+      ascentMeters: 85,
+      descentMeters: 82,
+      notes: "private logbook note",
+      gpx
+    })
+  });
+  assert.equal(createLogEntry.status, 201);
+  const logEntry = await createLogEntry.json();
+  assert.equal(logEntry.name, "Private test hike");
+  const storedPrivateData = await db.query(
+    `SELECT private_payload_ciphertext,
+            to_jsonb(hike_log_entries) - 'private_payload_ciphertext' AS plaintext_columns
+     FROM hike_log_entries WHERE id = $1`,
+    [logEntry.id]
+  );
+  assert.deepEqual(
+    Object.keys(storedPrivateData.rows[0].plaintext_columns).sort(),
+    ["created_at", "id", "updated_at", "user_id"]
+  );
+  assert.equal(storedPrivateData.rows[0].private_payload_ciphertext.includes("Private test hike"), false);
+  assert.equal(storedPrivateData.rows[0].private_payload_ciphertext.includes("private logbook note"), false);
+  assert.equal(storedPrivateData.rows[0].private_payload_ciphertext.includes("-71.01"), false);
+
+  const logbookResponse = await request("/api/logbook", { token: accessToken });
+  assert.equal(logbookResponse.status, 200);
+  const logbook = await logbookResponse.json();
+  assert.equal(logbook[0].id, logEntry.id);
+  assert.equal(Object.hasOwn(logbook[0], "notes"), false);
+  assert.equal(Object.hasOwn(logbook[0], "trackPoints"), false);
+  const logDetail = await request(`/api/logbook/${logEntry.id}`, { token: accessToken });
+  assert.equal((await logDetail.json()).notes, "private logbook note");
+  const exportedGpx = await request(`/api/logbook/${logEntry.id}/gpx`, { token: accessToken });
+  assert.equal(exportedGpx.status, 200);
+  assert.match(exportedGpx.headers.get("content-type"), /application\/gpx\+xml/);
+  assert.match(await exportedGpx.text(), /lat="42.01" lon="-71.01"/);
+
+  const otherToken = await issueAccessToken("other-integration-user");
+  const otherAccountResponse = await request("/api/auth/me", { token: otherToken });
+  createdUserIds.push((await otherAccountResponse.json()).id);
+  const otherUserRead = await request(`/api/logbook/${logEntry.id}`, { token: otherToken });
+  assert.equal(otherUserRead.status, 404);
+  const rejectedDtd = await request("/api/logbook", {
+    method: "POST",
+    token: accessToken,
+    body: JSON.stringify({
+      name: "Unsafe GPX",
+      hikedOn: today,
+      distanceMeters: null,
+      ascentMeters: null,
+      descentMeters: null,
+      notes: "",
+      gpx: '<!DOCTYPE gpx [<!ENTITY x SYSTEM "file:///etc/passwd">]><gpx/>'
+    })
+  });
+  assert.equal(rejectedDtd.status, 400);
+  const rejectedDate = await request("/api/logbook", {
+    method: "POST",
+    token: accessToken,
+    body: JSON.stringify({
+      name: "Invalid date",
+      hikedOn: "2026-02-31",
+      distanceMeters: null,
+      ascentMeters: null,
+      descentMeters: null,
+      notes: ""
+    })
+  });
+  assert.equal(rejectedDate.status, 400);
 
   const waypointId = randomUUID();
   const privatePlan = {
     name: "Private test hike",
     isPublic: false,
     trailIds: [trailId],
+    route,
     waypoints: [{
       id: waypointId,
       label: "Trailhead",
@@ -125,19 +584,50 @@ test("API validates requests and persists trails and shareable plans", async () 
   assert.equal(createPrivate.status, 201);
   const createdPrivate = await createPrivate.json();
   assert.match(createdPrivate.id, /^[0-9a-f-]{36}$/i);
+  const privatePlanStorage = await db.query(
+    `SELECT name, is_public, route_geom IS NULL AS route_is_null,
+            private_payload_ciphertext
+     FROM plans WHERE id = $1`,
+    [createdPrivate.id]
+  );
+  assert.equal(privatePlanStorage.rows[0].name, "Private plan");
+  assert.equal(privatePlanStorage.rows[0].is_public, false);
+  assert.equal(privatePlanStorage.rows[0].route_is_null, true);
+  assert.equal(privatePlanStorage.rows[0].private_payload_ciphertext.includes("Private test hike"), false);
+  assert.equal(privatePlanStorage.rows[0].private_payload_ciphertext.includes("-71"), false);
+  assert.equal((await db.query("SELECT 1 FROM waypoints WHERE plan_id = $1", [createdPrivate.id])).rowCount, 0);
+  assert.equal((await db.query("SELECT 1 FROM plan_trails WHERE plan_id = $1", [createdPrivate.id])).rowCount, 0);
 
   const privateWithoutToken = await request(`/api/plans/${createdPrivate.id}`);
   assert.equal(privateWithoutToken.status, 404);
   const privateWithToken = await request(`/api/plans/${createdPrivate.id}`, { token: ownerToken });
   assert.equal(privateWithToken.status, 200);
   const savedPrivate = await privateWithToken.json();
-  assert.deepEqual(savedPrivate.selectedTrails, [{ id: trailId, name: "Integration Test Trail" }]);
+  assert.equal(savedPrivate.selectedTrails[0].id, trailId);
+  assert.equal(savedPrivate.selectedTrails[0].name, "Integration Test Trail");
+  assert.equal(savedPrivate.selectedTrails[0].accessNotice, null);
   assert.equal(savedPrivate.waypoints[0].id, waypointId);
+  assert.equal(savedPrivate.route.distanceMeters, 1112);
+  assert.equal(savedPrivate.route.ascentMeters, 45);
+  assert.equal(savedPrivate.route.instructions[0].instruction, "Walk along Example Trail.");
+  assert.equal(savedPrivate.route.trailCoveragePercent, 100);
+  const privatePlanList = await request("/api/plans", { token: ownerToken });
+  assert.equal((await privatePlanList.json())[0].name, privatePlan.name);
+
+  const updatePrivate = await request(`/api/plans/${createdPrivate.id}`, {
+    method: "PUT",
+    token: ownerToken,
+    body: JSON.stringify({ ...privatePlan, name: "Updated private hike" })
+  });
+  assert.equal(updatePrivate.status, 200);
+  const updatedPrivate = await request(`/api/plans/${createdPrivate.id}`, { token: ownerToken });
+  assert.equal((await updatedPrivate.json()).name, "Updated private hike");
 
   const publicPlan = {
     name: "Public test hike",
     isPublic: true,
-    trailIds: [],
+    trailIds: [routeTrailId],
+    route,
     waypoints: []
   };
   const createPublic = await request("/api/plans", {
@@ -151,7 +641,11 @@ test("API validates requests and persists trails and shareable plans", async () 
 
   const publicWithoutToken = await request(`/api/plans/${createdPublic.id}`);
   assert.equal(publicWithoutToken.status, 200);
-  assert.equal((await publicWithoutToken.json()).name, publicPlan.name);
+  const savedPublic = await publicWithoutToken.json();
+  assert.equal(savedPublic.name, publicPlan.name);
+  assert.equal(savedPublic.route.trailCoveragePercent, 100);
+  assert.equal(savedPublic.route.instructions[0].instruction, "Walk along Example Trail.");
+  assert.equal(savedPublic.selectedTrails[0].id, routeTrailId);
 
   const invalidPlan = await request("/api/plans", {
     method: "POST",
@@ -159,4 +653,129 @@ test("API validates requests and persists trails and shareable plans", async () 
     body: JSON.stringify({ ...publicPlan, name: "" })
   });
   assert.equal(invalidPlan.status, 400);
+
+  const legacyPlanId = randomUUID();
+  const legacyWaypointId = randomUUID();
+  await db.query(
+    `INSERT INTO plans
+       (id, name, is_public, owner_token_hash, route_geom, route_distance_m, route_provider)
+     VALUES ($1, 'Legacy private hike', false, $2,
+             ST_SetSRID(ST_GeomFromText('LINESTRING(-71 42, -71.01 42.01)'), 4326),
+             1234, 'Legacy routing')`,
+    [legacyPlanId, ownerTokenHash]
+  );
+  await db.query(
+    "INSERT INTO plan_trails (plan_id, trail_id, position) VALUES ($1, $2, 0)",
+    [legacyPlanId, trailId]
+  );
+  await db.query(
+    `INSERT INTO waypoints (id, plan_id, label, notes, position, geom)
+     VALUES ($1, $2, 'Legacy trailhead', 'private waypoint note', 0,
+             ST_SetSRID(ST_MakePoint(-71, 42), 4326))`,
+    [legacyWaypointId, legacyPlanId]
+  );
+  const migrationScript = resolve(process.cwd(), "apps/api/dist/db/migrate.js");
+  const apiWorkingDirectory = resolve(process.cwd(), "apps/api");
+  const missingKeyMigration = spawnSync(process.execPath, [migrationScript], {
+    cwd: apiWorkingDirectory,
+    env: { ...process.env, DATABASE_URL: databaseUrl, USER_DATA_ENCRYPTION_KEY: "" },
+    encoding: "utf8"
+  });
+  assert.notEqual(missingKeyMigration.status, 0);
+  assert.match(missingKeyMigration.stderr, /USER_DATA_ENCRYPTION_KEY is required/);
+  assert.equal((await db.query("SELECT name FROM plans WHERE id = $1", [legacyPlanId])).rows[0].name, "Legacy private hike");
+  assert.equal((await db.query("SELECT 1 FROM waypoints WHERE plan_id = $1", [legacyPlanId])).rowCount, 1);
+
+  const migration = spawnSync(process.execPath, [migrationScript], {
+    cwd: apiWorkingDirectory,
+    env: {
+      ...process.env,
+      DATABASE_URL: databaseUrl,
+      USER_DATA_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64")
+    },
+    encoding: "utf8"
+  });
+  assert.equal(migration.status, 0, migration.stderr);
+  const encryptedLegacy = await db.query(
+    `SELECT name, route_geom IS NULL AS route_is_null, private_payload_ciphertext
+     FROM plans WHERE id = $1`,
+    [legacyPlanId]
+  );
+  assert.equal(encryptedLegacy.rows[0].name, "Private plan");
+  assert.equal(encryptedLegacy.rows[0].route_is_null, true);
+  assert.equal(encryptedLegacy.rows[0].private_payload_ciphertext.includes("private waypoint note"), false);
+  assert.equal((await db.query("SELECT 1 FROM waypoints WHERE plan_id = $1", [legacyPlanId])).rowCount, 0);
+  assert.equal((await db.query("SELECT 1 FROM plan_trails WHERE plan_id = $1", [legacyPlanId])).rowCount, 0);
+  const migratedPlanResponse = await request(`/api/plans/${legacyPlanId}`, { token: ownerToken });
+  assert.equal(migratedPlanResponse.status, 200);
+  const migratedPlan = await migratedPlanResponse.json();
+  assert.equal(migratedPlan.name, "Legacy private hike");
+  assert.equal(migratedPlan.waypoints[0].notes, "private waypoint note");
+  assert.equal(migratedPlan.selectedTrails[0].id, trailId);
+});
+
+test("plan creation rate-limits repeated write requests", async () => {
+  const statuses = [];
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const response = await request("/api/plans", {
+      method: "POST",
+      token: ownerToken,
+      body: JSON.stringify({})
+    });
+    statuses.push(response.status);
+  }
+  assert.ok(
+    statuses.includes(429),
+    `repeated plan writes should eventually be rate-limited; received ${statuses.join(", ")}`
+  );
+  assert.ok(statuses.every((status) => status === 400 || status === 429));
+});
+
+test("production API configuration refuses insecure origins and database transport", () => {
+  const configImport = "import('./apps/api/dist/config.js')";
+  const baseEnvironment = {
+    ...process.env,
+    DATABASE_URL: "postgres://openhike:example@localhost:5432/openhike",
+    NODE_ENV: "production",
+    ROUTING_PROVIDER: "disabled",
+    WEATHER_API_BASE_URL: "https://api.open-meteo.com/v1/forecast",
+    OIDC_ISSUER_URL: "https://identity.example.test",
+    OIDC_AUDIENCE: "openhike-api",
+    USER_DATA_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64")
+  };
+  const insecure = spawnSync(process.execPath, ["--input-type=module", "-e", configImport], {
+    cwd: process.cwd(),
+    env: { ...baseEnvironment, DATABASE_SSL_MODE: "disable", WEB_ORIGIN: "http://example.test" },
+    encoding: "utf8"
+  });
+  assert.notEqual(insecure.status, 0);
+  assert.match(insecure.stderr, /DATABASE_SSL_MODE=verify-full/);
+
+  const insecureOrigin = spawnSync(process.execPath, ["--input-type=module", "-e", configImport], {
+    cwd: process.cwd(),
+    env: { ...baseEnvironment, DATABASE_SSL_MODE: "verify-full", WEB_ORIGIN: "http://example.test" },
+    encoding: "utf8"
+  });
+  assert.notEqual(insecureOrigin.status, 0);
+  assert.match(insecureOrigin.stderr, /WEB_ORIGIN must use HTTPS/);
+
+  const insecureIssuer = spawnSync(process.execPath, ["--input-type=module", "-e", configImport], {
+    cwd: process.cwd(),
+    env: {
+      ...baseEnvironment,
+      DATABASE_SSL_MODE: "verify-full",
+      WEB_ORIGIN: "https://example.test",
+      OIDC_ISSUER_URL: "http://identity.example.test"
+    },
+    encoding: "utf8"
+  });
+  assert.notEqual(insecureIssuer.status, 0);
+  assert.match(insecureIssuer.stderr, /OIDC_ISSUER_URL must use HTTPS/);
+
+  const secure = spawnSync(process.execPath, ["--input-type=module", "-e", configImport], {
+    cwd: process.cwd(),
+    env: { ...baseEnvironment, DATABASE_SSL_MODE: "verify-full", WEB_ORIGIN: "https://example.test" },
+    encoding: "utf8"
+  });
+  assert.equal(secure.status, 0, secure.stderr);
 });

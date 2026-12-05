@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-openhike}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-openhike_dev_only}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - openhike-db:/var/lib/postgresql/data
     healthcheck:
@@ -16,5 +16,39 @@ services:
       timeout: 5s
       retries: 10
 
+  valhalla:
+    image: ghcr.io/valhalla/valhalla-scripted:3.9.3
+    profiles: ["routing"]
+    restart: unless-stopped
+    environment:
+      tile_urls: ${VALHALLA_TILE_URL:-}
+      build_elevation: ${VALHALLA_BUILD_ELEVATION:-True}
+      server_threads: ${VALHALLA_SERVER_THREADS:-2}
+    ports:
+      - "127.0.0.1:8002:8002"
+    volumes:
+      - openhike-valhalla:/custom_files
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8002/status >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30m
+
+  osm-trail-importer:
+    build:
+      context: ./tools/osm-importer
+    profiles: ["import"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-openhike}:${POSTGRES_PASSWORD:-openhike_dev_only}@db:5432/${POSTGRES_DB:-openhike}
+      OSM_PBF_PATH: ${OSM_PBF_PATH:-/input/region.osm.pbf}
+      OSM_SOURCE_URL: ${OSM_SOURCE_URL:-}
+    volumes:
+      - ${OSM_IMPORT_DIR:-./data/osm}:/input:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   openhike-db:
+  openhike-valhalla:

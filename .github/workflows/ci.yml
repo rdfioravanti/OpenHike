@@ -30,11 +30,18 @@ jobs:
       - run: npm audit --audit-level=high
       - name: Validate Docker Compose config
         run: docker compose config --quiet
+      - name: Build OSM importer image
+        if: matrix.node-version == 22
+        run: docker compose --profile import build osm-trail-importer
       - run: npm run build
 
   database-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22, 24]
     services:
       postgres:
         image: postgis/postgis:16-3.5-alpine
@@ -57,11 +64,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
       - run: npm run build
       - name: Apply database migrations
         run: npm run db:migrate
-      - name: Exercise API against PostGIS
-        run: npm run test:integration
+      - name: Run all discovered Node.js tests
+        run: npm test

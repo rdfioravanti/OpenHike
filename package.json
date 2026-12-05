@@ -11,6 +11,7 @@
     "dev": "npm run build --workspace=@openhike/shared && concurrently -k -n api,web \"npm run dev --workspace=@openhike/api\" \"npm run dev --workspace=@openhike/web\"",
     "build": "npm run build --workspace=@openhike/shared && npm run build --workspace=@openhike/api && npm run build --workspace=@openhike/web",
     "db:migrate": "npm run db:migrate --workspace=@openhike/api",
+    "test": "node --test",
     "test:integration": "node --test apps/api/test/integration.test.mjs"
   },
   "devDependencies": {

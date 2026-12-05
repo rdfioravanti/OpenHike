@@ -7,3 +7,11 @@ dist/
 !.env.example
 .DS_Store
 coverage/
+
+# OpenStreetMap extracts and generated Valhalla routing data are local-only.
+*.osm.pbf
+.valhalla/
+valhalla-data/
+valhalla_tiles/
+valhalla_tiles.tar
+valhalla_tiles.tar.gz

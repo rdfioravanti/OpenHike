@@ -1,5 +1,9 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 
+// URL-glob route patterns ("**/api/...") do not match requests in this
+// environment (verified with a probe), so every interception uses a predicate.
+const apiPath = (url: URL) => url.pathname.startsWith("/api/");
+
 const routePreview = {
   geometry: {
     type: "LineString",
@@ -56,7 +60,7 @@ async function respondJson(route: Route, body: unknown, status = 200) {
 }
 
 async function mockApplicationApis(page: Page) {
-  await page.route("https://maps.test/**", (route) =>
+  await page.route((url) => url.hostname === "maps.test", (route) =>
     respondJson(route, {
       version: 8,
       sources: {},
@@ -67,13 +71,9 @@ async function mockApplicationApis(page: Page) {
       }]
     })
   );
-  await page.route("**/api/**", async (route) => {
+  await page.route(apiPath, async (route) => {
     const request = route.request();
     const url = new URL(request.url());
-    if (!url.pathname.startsWith("/api/")) {
-      await route.fallback();
-      return;
-    }
     if (url.pathname === "/api/status") {
       await respondJson(route, {
         routing: { provider: "valhalla", ready: true, status: "ready" },
@@ -117,14 +117,17 @@ async function addWaypoint(page: Page, name: string) {
 test("first route generation, automatic updates, retry, and elevation pinning", async ({ page }) => {
   const routeRequests: Record<string, unknown>[] = [];
   await mockApplicationApis(page);
-  await page.route("**/api/routes/preview", async (route) => {
-    routeRequests.push(route.request().postDataJSON() as Record<string, unknown>);
-    if (routeRequests.length === 2) {
-      await respondJson(route, { error: "Mock Valhalla timeout." }, 502);
-      return;
+  await page.route(
+    (url) => apiPath(url) && url.pathname === "/api/routes/preview",
+    async (route) => {
+      routeRequests.push(route.request().postDataJSON() as Record<string, unknown>);
+      if (routeRequests.length === 2) {
+        await respondJson(route, { error: "Mock Valhalla timeout." }, 502);
+        return;
+      }
+      await respondJson(route, routePreview);
     }
-    await respondJson(route, routePreview);
-  });
+  );
   await page.goto("/");
 
   await addWaypoint(page, "Northhead");
@@ -153,6 +156,46 @@ test("first route generation, automatic updates, retry, and elevation pinning", 
   await page.getByRole("button", { name: "Unpin map point" }).click();
   await expect(page.locator(".elevation-hover-readout")).not.toContainText("Pinned");
   await expect(page.locator(".map-legend")).not.toContainText("Profile point");
+});
+
+test("weather forecasts load for planned points and are not refetched for label edits", async ({ page }) => {
+  const weatherRequests: string[] = [];
+  await mockApplicationApis(page);
+  await page.route("**/api/routes/preview", (route) => respondJson(route, routePreview));
+  // Registered after mockApplicationApis so it takes precedence for weather.
+  await page.route(
+    (url) => apiPath(url) && url.pathname === "/api/weather",
+    async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === "/api/weather") {
+      weatherRequests.push(`${url.searchParams.get("latitude")},${url.searchParams.get("longitude")}`);
+      await respondJson(route, weatherReport);
+      return;
+    }
+    await route.fallback();
+  });
+  await page.goto("/");
+
+  // A single waypoint with no route produces exactly one weather point.
+  await addWaypoint(page, "Northhead");
+  await expect(page.locator(".weather-card")).toHaveCount(1);
+  // The mocked report carries timezone America/New_York; assert on that rather
+  // than a temperature so the test is independent of the default unit system.
+  await expect(page.locator(".weather-card")).toContainText("America/New_York");
+  const requestsAfterWaypoint = weatherRequests.length;
+  expect(requestsAfterWaypoint).toBeGreaterThan(0);
+
+  // Renaming the waypoint changes its label but not its coordinates, so the
+  // memoized weather points keep their identity and no refetch is triggered.
+  await page.getByLabel("Waypoint 1 name").fill("Renamed trailhead");
+  await expect(page.getByLabel("Waypoint 1 name")).toHaveValue("Renamed trailhead");
+  await page.waitForTimeout(600); // longer than the weather effect's debounce
+  expect(weatherRequests).toHaveLength(requestsAfterWaypoint);
+
+  // Changing the forecast date is a real input change and must refetch.
+  await page.getByLabel("Forecast date").fill("2026-01-02");
+  await expect.poll(() => weatherRequests.length).toBeGreaterThan(requestsAfterWaypoint);
 });
 
 test("trail contribution section appears after the logbook", async ({ page }) => {

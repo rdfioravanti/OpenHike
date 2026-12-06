@@ -72,6 +72,13 @@ async function revokeOwnerToken(): Promise<void> {
   }
 }
 
+// Turns a non-OK API response into the Error thrown to callers, preferring the
+// server's { error } message when the body is valid JSON.
+async function apiErrorFromResponse(response: Response): Promise<Error> {
+  const result = await response.json().catch(() => null) as { error?: string } | null;
+  return new Error(result?.error ?? `Request failed (${response.status}).`);
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
@@ -82,10 +89,7 @@ async function request<T>(
   if (bearerToken) headers.set("Authorization", `Bearer ${bearerToken}`);
 
   const response = await fetch(`${apiBaseUrl}${path}`, { ...options, headers });
-  if (!response.ok) {
-    const result = await response.json().catch(() => null) as { error?: string } | null;
-    throw new Error(result?.error ?? `Request failed (${response.status}).`);
-  }
+  if (!response.ok) throw await apiErrorFromResponse(response);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
@@ -199,10 +203,7 @@ export const api = {
       `${apiBaseUrl}/api/logbook/${encodeURIComponent(id)}/gpx`,
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
-    if (!response.ok) {
-      const result = await response.json().catch(() => null) as { error?: string } | null;
-      throw new Error(result?.error ?? `Request failed (${response.status}).`);
-    }
+    if (!response.ok) throw await apiErrorFromResponse(response);
     return response.blob();
   }
 };

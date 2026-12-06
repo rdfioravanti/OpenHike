@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useState,
   type KeyboardEvent,
   type MouseEvent,
@@ -24,6 +25,28 @@ export function ElevationChart({
   const activeSampleIndex = pinnedSampleIndex ?? hoveredSampleIndex;
   const activeSample = activeSampleIndex === null ? null : samples[activeSampleIndex];
 
+  // Derived chart geometry is memoized so pointer-move interactions do not
+  // recompute the polyline or rescan every sample. The min/max loop also avoids
+  // spreading large elevation arrays into Math.min/Math.max (a stack risk at
+  // very high sample counts).
+  const chart = useMemo(() => {
+    if (samples.length < 2) return null;
+    let minimum = samples[0].elevationMeters;
+    let maximum = minimum;
+    for (const sample of samples) {
+      if (sample.elevationMeters < minimum) minimum = sample.elevationMeters;
+      if (sample.elevationMeters > maximum) maximum = sample.elevationMeters;
+    }
+    const elevationRange = Math.max(1, maximum - minimum);
+    const distanceRange = Math.max(1, samples[samples.length - 1].distanceMeters);
+    const points = samples.map((sample) => {
+      const x = 8 + (sample.distanceMeters / distanceRange) * 284;
+      const y = 8 + ((maximum - sample.elevationMeters) / elevationRange) * 74;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    return { minimum, maximum, elevationRange, distanceRange, points };
+  }, [samples]);
+
   useEffect(() => {
     setHoveredSampleIndex(null);
     setPinnedSampleIndex(null);
@@ -33,20 +56,11 @@ export function ElevationChart({
     onActiveDistanceChange(activeSample?.distanceMeters ?? null);
   }, [activeSample?.distanceMeters, onActiveDistanceChange]);
 
-  if (samples.length < 2) {
+  if (!chart) {
     return <p className="muted-copy">Elevation data is not available for this route.</p>;
   }
 
-  const elevations = samples.map((sample) => sample.elevationMeters);
-  const minimum = Math.min(...elevations);
-  const maximum = Math.max(...elevations);
-  const elevationRange = Math.max(1, maximum - minimum);
-  const distanceRange = Math.max(1, samples[samples.length - 1].distanceMeters);
-  const points = samples.map((sample) => {
-    const x = 8 + (sample.distanceMeters / distanceRange) * 284;
-    const y = 8 + ((maximum - sample.elevationMeters) / elevationRange) * 74;
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(" ");
+  const { minimum, maximum, elevationRange, distanceRange, points } = chart;
   const activeX = activeSample
     ? 8 + (activeSample.distanceMeters / distanceRange) * 284
     : null;
@@ -54,6 +68,9 @@ export function ElevationChart({
     ? 8 + ((maximum - activeSample.elevationMeters) / elevationRange) * 74
     : null;
 
+  // Samples are sorted by distance, so the nearest sample to a pointer position
+  // is found by binary search plus a check of the immediate neighbors (ties and
+  // duplicated distances can make an adjacent sample marginally closer).
   const nearestSampleIndex = (clientX: number, bounds: DOMRect) => {
     if (bounds.width <= 0) return;
     const pointerX = ((clientX - bounds.left) / bounds.width) * 300;
@@ -61,15 +78,26 @@ export function ElevationChart({
       distanceRange,
       ((pointerX - 8) / 284) * distanceRange
     ));
-    let nearestIndex = 0;
-    let nearestDistance = Number.POSITIVE_INFINITY;
-    samples.forEach((sample, index) => {
-      const difference = Math.abs(sample.distanceMeters - distanceAtPointer);
+    let low = 0;
+    let high = samples.length - 1;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (samples[middle].distanceMeters < distanceAtPointer) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    let nearestIndex = low;
+    let nearestDistance = Math.abs(samples[low].distanceMeters - distanceAtPointer);
+    for (const candidate of [low - 1, low + 1]) {
+      if (candidate < 0 || candidate >= samples.length) continue;
+      const difference = Math.abs(samples[candidate].distanceMeters - distanceAtPointer);
       if (difference < nearestDistance) {
         nearestDistance = difference;
-        nearestIndex = index;
+        nearestIndex = candidate;
       }
-    });
+    }
     return nearestIndex;
   };
 

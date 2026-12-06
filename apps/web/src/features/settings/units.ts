@@ -24,10 +24,9 @@ export function formatElevation(meters: number, system: UnitSystem): string {
   return `${Math.round(value)} ${system === "imperial" ? "ft" : "m"}`;
 }
 
-export function formatShortDistance(meters: number, system: UnitSystem): string {
-  const value = system === "imperial" ? meters * 3.28084 : meters;
-  return `${Math.round(value)} ${system === "imperial" ? "ft" : "m"}`;
-}
+// Short distances (e.g. trail coverage buffers) render with the same rounded
+// meter/foot treatment as elevation, so they share one formatter.
+export const formatShortDistance = formatElevation;
 
 export function formatTemperature(celsius: number | null, system: UnitSystem): string {
   if (celsius === null) return "—";

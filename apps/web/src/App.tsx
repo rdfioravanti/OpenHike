@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type Coordinate,
   type PlanPage,
@@ -90,6 +90,21 @@ export function App() {
   const selectedTrailIds = selectedTrails.map((trail) => trail.id);
   const selectedTrailIdsKey = selectedTrailIds.join(",");
   const routePreferencesKey = `${roadPreference}:${selectedTrailIdsKey}`;
+  // Memoized so the weather fetch effect and WeatherSection share one computation.
+  const plannedWeatherPointsList = useMemo(
+    () => plannedWeatherPoints(route, waypoints, weatherDate, weatherTime),
+    [route, waypoints, weatherDate, weatherTime]
+  );
+  // The fetch effect keys on these coordinates instead of the points array: editing
+  // a waypoint's label or notes must not re-trigger forecast lookups. Labels are
+  // display-only (route mode uses fixed Start/Midpoint/Finish labels), so they are
+  // deliberately excluded from the key.
+  const plannedWeatherPointsKey = useMemo(
+    () => plannedWeatherPointsList
+      .map((point) => `${point.latitude},${point.longitude}:${point.date}:${point.time}`)
+      .join("|"),
+    [plannedWeatherPointsList]
+  );
   const loadTrails = useCallback(
     (bounds: [number, number, number, number]) => api.getTrails(bounds, trailFilters),
     [trailFilters]
@@ -199,9 +214,13 @@ export function App() {
     setElevationDistanceMeters(null);
   }, [route, routeView]);
 
+  // Mirrors the memoized points so the fetch effect can read the current list
+  // without depending on its identity (which changes on every waypoints edit).
+  const plannedWeatherPointsRef = useRef(plannedWeatherPointsList);
+  plannedWeatherPointsRef.current = plannedWeatherPointsList;
+
   useEffect(() => {
-    const points = plannedWeatherPoints(route, waypoints, weatherDate, weatherTime);
-    if (points.length === 0 || !weatherDate || !weatherTime) {
+    if (plannedWeatherPointsList.length === 0 || !weatherDate || !weatherTime) {
       setWeatherReports([]);
       setWeatherError("");
       return;
@@ -210,7 +229,7 @@ export function App() {
     setWeatherReports([]);
     setWeatherError("");
     const timer = window.setTimeout(() => {
-      void Promise.all(points.map(async (point) => ({
+      void Promise.all(plannedWeatherPointsRef.current.map(async (point) => ({
         label: point.label,
         report: await api.getWeather(
           { latitude: point.latitude, longitude: point.longitude },
@@ -233,7 +252,10 @@ export function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [route, waypoints, weatherDate, weatherTime]);
+    // plannedWeatherPointsKey captures every input the fetch depends on
+    // (coordinates, dates, times); keying on the points array identity would
+    // refetch on label/notes edits that do not move any forecast point.
+  }, [plannedWeatherPointsKey, weatherDate, weatherTime]);
 
   const addWaypoint = useCallback((coordinate: Coordinate, label?: string) => {
     if (drawingTrail) return;
@@ -745,8 +767,7 @@ export function App() {
           </section>
 
           <WeatherSection
-            route={route}
-            waypoints={waypoints}
+            plannedPointCount={plannedWeatherPointsList.length}
             weatherDate={weatherDate}
             weatherTime={weatherTime}
             weatherReports={weatherReports}

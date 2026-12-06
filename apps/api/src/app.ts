@@ -34,17 +34,25 @@ export type AuthorizationRequest = {
   headers: { authorization?: string | string[] };
 };
 
-export function capabilityHash(request: AuthorizationRequest): string | null {
+// Bearer tokens are hashed for storage/comparison; OIDC access tokens are opaque
+// and must be verified with the provider, so they only get a length sanity check.
+function bearerTokenOf(request: AuthorizationRequest): string | null {
   const authorization = request.headers.authorization;
   if (typeof authorization !== "string" || !authorization.startsWith("Bearer ")) return null;
-  const token = authorization.slice("Bearer ".length).trim();
-  if (token.length < 20 || token.length > 200) return null;
+  return authorization.slice("Bearer ".length).trim();
+}
+
+export function capabilityHash(request: AuthorizationRequest): string | null {
+  const token = bearerTokenOf(request);
+  if (!token || token.length < 20 || token.length > 200) return null;
   return createHash("sha256").update(token).digest("hex");
 }
 
-// Every owner-token endpoint rejects revoked tokens up front, so a burned token can
-// never read, list, or mutate plans. A brand-new token (no plans yet, no rotation
-// record) is current by definition.
+// Classification of an owner token hash, resolved in a single round trip:
+// - "current": the hash owns at least one plan, or has no record at all (a
+//   brand-new token is current by definition).
+// - "rotated": the hash was migrated away from; its plans belong to another token.
+// - "revoked": the hash was permanently burned and can never read or mutate again.
 type OwnerTokenStatus = "current" | "rotated" | "revoked";
 
 async function ownerTokenStatus(ownerHash: string): Promise<OwnerTokenStatus> {
@@ -61,6 +69,21 @@ async function ownerTokenStatus(ownerHash: string): Promise<OwnerTokenStatus> {
   return "current";
 }
 
+// Resolves the bearer token's hash, or replies 401 and returns null when the
+// header is missing or malformed. Shared by every owner-token guard so the
+// "no valid token" rejection exists in exactly one place.
+function resolveOwnerTokenHash(
+  request: AuthorizationRequest,
+  reply: FastifyReply
+): string | null {
+  const hash = capabilityHash(request);
+  if (!hash) {
+    reply.code(401).send({ error: "A valid plan access token is required." });
+    return null;
+  }
+  return hash;
+}
+
 // The migration endpoint accepts a current token so its owner can move stored plans
 // to a new one; the old hash is then recorded as rotated-out. Revoked tokens are
 // denied, and an already-rotated-out token cannot migrate again (its plans belong to
@@ -71,26 +94,17 @@ async function requireMigratableOwnerToken(
   request: AuthorizationRequest,
   reply: FastifyReply
 ): Promise<string | null> {
-  const hash = capabilityHash(request);
-  if (!hash) {
-    reply.code(401).send({ error: "A valid plan access token is required." });
-    return null;
-  }
-  const result = await pool.query(
-    `SELECT EXISTS (SELECT 1 FROM plans WHERE owner_token_hash = $1) AS owns_plans,
-            (SELECT revoked FROM plan_owner_tokens WHERE owner_token_hash = $1) AS revoked`,
-    [hash]
-  );
-  const row = result.rows[0];
-  if (row?.revoked === true) {
+  const hash = resolveOwnerTokenHash(request, reply);
+  if (!hash) return null;
+  const status = await ownerTokenStatus(hash);
+  if (status === "revoked") {
     reply.code(401).send({ error: "This plan access token has been revoked." });
     return null;
   }
-  if (!row?.owns_plans) {
-    // No plans owned: either already rotated out (record exists, not revoked) or a
-    // brand-new token with no record. Both are rejected — the former because its
-    // plans belong to the token that took them over, the latter because there is
-    // nothing to migrate.
+  // A rotated-out or brand-new token owns no plans and cannot migrate: the former
+  // because its plans belong to the token that took them over, the latter because
+  // there is nothing recorded to take over.
+  if (status !== "current") {
     reply.code(401).send({
       error: "This plan access token has no migration record. Rotate it first, then migrate with the old token."
     });
@@ -106,11 +120,8 @@ async function requireActiveOwnerToken(
   request: AuthorizationRequest,
   reply: FastifyReply
 ): Promise<string | null> {
-  const hash = capabilityHash(request);
-  if (!hash) {
-    reply.code(401).send({ error: "A valid plan access token is required." });
-    return null;
-  }
+  const hash = resolveOwnerTokenHash(request, reply);
+  if (!hash) return null;
   const status = await ownerTokenStatus(hash);
   if (status === "revoked") {
     reply.code(401).send({ error: "This plan access token has been revoked." });
@@ -127,15 +138,54 @@ async function requireActiveOwnerToken(
 
 // Records a token hash as current (or re-activates it) so revocation and rotation
 // always have a record to work from. Called whenever a plan is created or migrated.
+// Passing revoked = true records the hash as permanently denied instead.
 async function recordActiveOwnerToken(
   client: { query: (sql: string, values?: unknown[]) => Promise<unknown> },
-  ownerHash: string
+  ownerHash: string,
+  revoked = false
 ): Promise<void> {
   await client.query(
-    `INSERT INTO plan_owner_tokens (owner_token_hash) VALUES ($1)
-     ON CONFLICT (owner_token_hash) DO UPDATE SET revoked = false`,
-    [ownerHash]
+    `INSERT INTO plan_owner_tokens (owner_token_hash, revoked) VALUES ($1, $2)
+     ON CONFLICT (owner_token_hash) DO UPDATE SET revoked = $2`,
+    [ownerHash, revoked]
   );
+}
+
+// Inserts a plan's selected trails and waypoints in one statement each instead of
+// one round trip per row. Empty lists skip the query entirely, matching the prior
+// loop behavior of inserting nothing.
+async function insertPlanTrailsAndWaypoints(
+  client: { query: (sql: string, values?: unknown[]) => Promise<unknown> },
+  planId: string,
+  trailIds: string[],
+  waypoints: PlanInput["waypoints"]
+): Promise<void> {
+  if (trailIds.length > 0) {
+    const values: unknown[] = [];
+    const tuples = trailIds.map((_, position) => {
+      values.push(planId, trailIds[position], position);
+      const offset = position * 3;
+      return `($${offset + 1}, $${offset + 2}, $${offset + 3})`;
+    });
+    await client.query(
+      `INSERT INTO plan_trails (plan_id, trail_id, position) VALUES ${tuples.join(", ")}`,
+      values
+    );
+  }
+  if (waypoints.length > 0) {
+    const values: unknown[] = [];
+    const tuples = waypoints.map((waypoint, position) => {
+      values.push(waypoint.id, planId, waypoint.label, waypoint.notes, position,
+        waypoint.longitude, waypoint.latitude);
+      const offset = position * 7;
+      return `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5},
+        ST_SetSRID(ST_MakePoint($${offset + 6}, $${offset + 7}), 4326))`;
+    });
+    await client.query(
+      `INSERT INTO waypoints (id, plan_id, label, notes, position, geom) VALUES ${tuples.join(", ")}`,
+      values
+    );
+  }
 }
 
 export type AuthenticatedUser = {
@@ -225,10 +275,7 @@ async function requireAuthenticatedUser(
     reply.code(503).send({ error: "Account features require OIDC provider configuration." });
     return null;
   }
-  const authorization = request.headers.authorization;
-  const token = typeof authorization === "string" && authorization.startsWith("Bearer ")
-    ? authorization.slice("Bearer ".length).trim()
-    : "";
+  const token = bearerTokenOf(request);
   if (!token || token.length > 16_384) {
     reply.code(401).send({ error: "A valid OIDC access token is required." });
     return null;
@@ -312,11 +359,14 @@ export function requireTrailEditor(request: AuthorizationRequest, reply: Fastify
   return true;
 }
 
+// The stored route geometry is already a LineString with [longitude, latitude]
+// pairs, so it serializes directly; the previous copy of each coordinate was a
+// no-op remap.
 function routeGeometryJson(route: ReturnType<typeof planInputSchema.parse>["route"]): string | null {
   if (!route) return null;
   return JSON.stringify({
     type: "LineString",
-    coordinates: route.geometry.coordinates.map(([longitude, latitude]) => [longitude, latitude])
+    coordinates: route.geometry.coordinates
   });
 }
 
@@ -567,7 +617,12 @@ export async function buildApp() {
         : `geom && ST_MakeEnvelope(${minLon}, ${minLat}, ${maxLon}, ${maxLat}, 4326)`);
     }
     if (filters.data.query) {
-      conditions.push(`strpos(lower(name), lower(${addValue(filters.data.query)})) > 0`);
+      // Case-insensitive substring match with the same semantics as the previous
+      // strpos(lower(name), lower($n)) > 0 filter, but written so the pg_trgm GIN
+      // index on lower(name) can serve it. Wildcards in user input are escaped so
+      // they match literally instead of acting as LIKE patterns.
+      const escapedQuery = filters.data.query.replace(/[\\%_]/g, "\\$&");
+      conditions.push(`lower(name) LIKE ${addValue(`%${escapedQuery}%`)} ESCAPE '\\'`);
     }
     if (filters.data.difficulty) {
       conditions.push(`difficulty = ${addValue(filters.data.difficulty)}`);
@@ -969,35 +1024,16 @@ export async function buildApp() {
         ]
       );
       if (parsed.data.isPublic) {
-        for (const [position, trailId] of parsed.data.trailIds.entries()) {
-          await client.query(
-            "INSERT INTO plan_trails (plan_id, trail_id, position) VALUES ($1, $2, $3)",
-            [planId, trailId, position]
-          );
-        }
-        for (const [position, waypoint] of parsed.data.waypoints.entries()) {
-          await client.query(
-            `INSERT INTO waypoints (id, plan_id, label, notes, position, geom)
-             VALUES ($1, $2, $3, $4, $5, ST_SetSRID(ST_MakePoint($6, $7), 4326))`,
-            [
-              waypoint.id,
-              planId,
-              waypoint.label,
-              waypoint.notes,
-              position,
-              waypoint.longitude,
-              waypoint.latitude
-            ]
-          );
-        }
+        await insertPlanTrailsAndWaypoints(
+          client,
+          planId,
+          parsed.data.trailIds,
+          parsed.data.waypoints
+        );
       }
       // Record the token as current so a later revocation or rotation always has a
       // hash record to work from, even if this was the token's first plan.
-      await client.query(
-        `INSERT INTO plan_owner_tokens (owner_token_hash) VALUES ($1)
-         ON CONFLICT (owner_token_hash) DO UPDATE SET revoked = false`,
-        [ownerHash]
-      );
+      await recordActiveOwnerToken(client, ownerHash);
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK");
@@ -1074,11 +1110,7 @@ export async function buildApp() {
       }
       // Record the old hash as rotated-out (not revoked) so it is denied for reads and
       // mutations but its record documents the rotation. Plans now belong to newHash.
-      await client.query(
-        `INSERT INTO plan_owner_tokens (owner_token_hash) VALUES ($1)
-         ON CONFLICT (owner_token_hash) DO UPDATE SET revoked = false`,
-        [oldHash]
-      );
+      await recordActiveOwnerToken(client, oldHash);
       migratedPlans = plansResult.rowCount ?? 0;
       await client.query("COMMIT");
     } catch (error) {
@@ -1115,11 +1147,7 @@ export async function buildApp() {
         );
         // Record the hash as rotated-out first: revocation deletes the token's
         // plans, and without a record there would be nothing to migrate from.
-        await client.query(
-          `INSERT INTO plan_owner_tokens (owner_token_hash) VALUES ($1)
-           ON CONFLICT (owner_token_hash) DO UPDATE SET revoked = false`,
-          [ownerHash]
-        );
+        await recordActiveOwnerToken(client, ownerHash);
         await client.query(
           `UPDATE plan_owner_tokens SET revoked = true WHERE owner_token_hash = $1`,
           [ownerHash]
@@ -1128,11 +1156,7 @@ export async function buildApp() {
         return { deletedPlans: deleted.rowCount };
       }
       // Not current: mark revoked so migration with this token is denied.
-      await client.query(
-        `INSERT INTO plan_owner_tokens (owner_token_hash, revoked) VALUES ($1, true)
-         ON CONFLICT (owner_token_hash) DO UPDATE SET revoked = true`,
-        [ownerHash]
-      );
+      await recordActiveOwnerToken(client, ownerHash, true);
       await client.query("COMMIT");
       return { deletedPlans: 0 };
     } catch (error) {
@@ -1206,27 +1230,12 @@ export async function buildApp() {
       await client.query("DELETE FROM plan_trails WHERE plan_id = $1", [request.params.id]);
       await client.query("DELETE FROM waypoints WHERE plan_id = $1", [request.params.id]);
       if (parsed.data.isPublic) {
-        for (const [position, trailId] of parsed.data.trailIds.entries()) {
-          await client.query(
-            "INSERT INTO plan_trails (plan_id, trail_id, position) VALUES ($1, $2, $3)",
-            [request.params.id, trailId, position]
-          );
-        }
-        for (const [position, waypoint] of parsed.data.waypoints.entries()) {
-          await client.query(
-            `INSERT INTO waypoints (id, plan_id, label, notes, position, geom)
-             VALUES ($1, $2, $3, $4, $5, ST_SetSRID(ST_MakePoint($6, $7), 4326))`,
-            [
-              waypoint.id,
-              request.params.id,
-              waypoint.label,
-              waypoint.notes,
-              position,
-              waypoint.longitude,
-              waypoint.latitude
-            ]
-          );
-        }
+        await insertPlanTrailsAndWaypoints(
+          client,
+          request.params.id,
+          parsed.data.trailIds,
+          parsed.data.waypoints
+        );
       }
       await client.query("COMMIT");
     } catch (error) {

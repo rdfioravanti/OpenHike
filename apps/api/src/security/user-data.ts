@@ -11,11 +11,17 @@ const envelopeSchema = z.object({
 
 export class UserDataEncryptionError extends Error {}
 
+// The key comes from validated startup configuration and never changes at runtime,
+// so it is decoded once instead of on every encrypt/decrypt/hash call (those run
+// per plan row and per logbook entry on list endpoints).
+let cachedKey: Buffer | null = null;
+
 function encryptionKey(): Buffer {
   if (!env.USER_DATA_ENCRYPTION_KEY) {
     throw new UserDataEncryptionError("User data encryption is not configured.");
   }
-  return Buffer.from(env.USER_DATA_ENCRYPTION_KEY, "base64");
+  cachedKey ??= Buffer.from(env.USER_DATA_ENCRYPTION_KEY, "base64");
+  return cachedKey;
 }
 
 export function encryptUserData(value: unknown, purpose: string): string {

@@ -37,6 +37,9 @@ const ownerToken = `${randomUUID()}${randomUUID()}`;
 const ownerTokenHash = createHash("sha256").update(ownerToken).digest("hex");
 const trailId = randomUUID();
 const routeTrailId = randomUUID();
+// A pool of extra trails so one plan can carry many selected trails through the
+// batched multi-row insert path at a scale the single-trail fixtures never reach.
+const bulkTrailIds = Array.from({ length: 30 }, () => randomUUID());
 const editorToken = "integration-editor-token-long-enough-123";
 const createdTrailIds = [];
 const createdUserIds = [];
@@ -218,6 +221,13 @@ before(async () => {
              NULL, 'CC0-1.0',
              ST_Multi(ST_GeomFromText('LINESTRING(0 0, 0.01 0)', 4326)))`,
     [routeTrailId]
+  );
+  await db.query(
+    `INSERT INTO trails (id, name, description, difficulty, source, source_url, source_license, geom)
+     SELECT id, 'Bulk Fixture Trail ' || n, NULL, 'easy', 'integration-test', NULL, 'CC0-1.0',
+            ST_Multi(ST_GeomFromText('LINESTRING(-71 42, -71.01 42.01)', 4326))
+     FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, n)`,
+    [bulkTrailIds]
   );
 
   const generatedKeys = await generateKeyPair("RS256");
@@ -448,6 +458,7 @@ after(async () => {
     await db.query("DELETE FROM plans WHERE owner_token_hash = $1", [ownerTokenHash]);
     await db.query("DELETE FROM trails WHERE id = $1", [trailId]);
     await db.query("DELETE FROM trails WHERE id = $1", [routeTrailId]);
+    await db.query("DELETE FROM trails WHERE id = ANY($1::uuid[])", [bulkTrailIds]);
     if (createdTrailIds.length) {
       await db.query("DELETE FROM trails WHERE id = ANY($1::uuid[])", [createdTrailIds]);
     }
@@ -1158,6 +1169,118 @@ test("private and public plans persist and enforce access rules", async () => {
     token: ownerToken
   });
   assert.equal(deletePublicByOwner.status, 204);
+});
+
+test("plans with many trails and waypoints persist through batched inserts", async () => {
+  // Use a dedicated token: the shared owner-token fixture is rate-limited to 10 plan
+  // writes per minute by an earlier test, and this suite needs several more creates.
+  const bulkToken = `${randomUUID()}${randomUUID()}`;
+  await db.query("DELETE FROM plans WHERE owner_token_hash = $1", [
+    createHash("sha256").update(bulkToken).digest("hex")
+  ]);
+  const loopRoute = await createLoopRouteFixture();
+  const waypoints = Array.from({ length: 40 }, (_, index) => ({
+    id: randomUUID(),
+    label: `Waypoint ${index}`,
+    notes: index % 2 === 0 ? `Note for waypoint ${index}` : null,
+    latitude: 42 + index / 10_000,
+    longitude: -71 - index / 10_000
+  }));
+  const bulkPlan = {
+    name: "Bulk insert test hike",
+    isPublic: true,
+    trailIds: [...bulkTrailIds],
+    route: loopRoute,
+    waypoints
+  };
+  const created = await request("/api/plans", {
+    method: "POST",
+    token: bulkToken,
+    body: JSON.stringify(bulkPlan)
+  });
+  assert.equal(created.status, 201);
+  const createdPlan = await created.json();
+  // Clean up as we go so a mid-test assertion failure cannot leave fixtures behind.
+  try {
+
+  // The stored rows must match the request exactly: positions are sequential from
+  // zero in request order, and geometry/labels/notes survive the batched insert.
+  const storedTrails = await db.query(
+    `SELECT trail_id, position FROM plan_trails WHERE plan_id = $1 ORDER BY position`,
+    [createdPlan.id]
+  );
+  assert.deepEqual(storedTrails.rows.map((row) => row.trail_id), bulkTrailIds);
+  assert.deepEqual(storedTrails.rows.map((row) => row.position),
+    bulkTrailIds.map((_, position) => position));
+  const storedWaypoints = await db.query(
+    `SELECT id, label, notes, position,
+            ST_Y(geom) AS latitude, ST_X(geom) AS longitude
+     FROM waypoints WHERE plan_id = $1 ORDER BY position`,
+    [createdPlan.id]
+  );
+  assert.equal(storedWaypoints.rowCount, waypoints.length);
+  storedWaypoints.rows.forEach((row, index) => {
+    const expected = waypoints[index];
+    assert.equal(row.id, expected.id);
+    assert.equal(row.label, expected.label);
+    assert.equal(row.notes, expected.notes);
+    assert.equal(row.position, index);
+    assert.ok(Math.abs(Number(row.latitude) - expected.latitude) < 1e-9);
+    assert.ok(Math.abs(Number(row.longitude) - expected.longitude) < 1e-9);
+  });
+
+  // The API read path must agree with the stored rows.
+  const fetched = await request(`/api/plans/${createdPlan.id}`);
+  assert.equal(fetched.status, 200);
+  const savedPlan = await fetched.json();
+  assert.deepEqual(savedPlan.selectedTrails.map((trail) => trail.id), bulkTrailIds);
+  assert.deepEqual(savedPlan.waypoints.map((waypoint) => waypoint.id), waypoints.map((w) => w.id));
+  assert.equal(savedPlan.waypoints[39].label, "Waypoint 39");
+  assert.equal(savedPlan.waypoints[39].notes, null);
+  assert.equal(savedPlan.waypoints[38].notes, "Note for waypoint 38");
+
+  // An update replaces both sets wholesale: a different trail selection and a
+  // smaller waypoint list must fully overwrite the batched originals.
+  const replacementTrailId = randomUUID();
+  await db.query(
+    `INSERT INTO trails (id, name, description, difficulty, source, source_url, source_license, geom)
+     VALUES ($1, 'Replacement Fixture Trail', NULL, 'easy', 'integration-test', NULL, 'CC0-1.0',
+             ST_Multi(ST_GeomFromText('LINESTRING(-71 42, -71.01 42.01)', 4326)))`,
+    [replacementTrailId]
+  );
+  try {
+    const updated = await request(`/api/plans/${createdPlan.id}`, {
+      method: "PUT",
+      token: bulkToken,
+      body: JSON.stringify({
+        ...bulkPlan,
+        name: "Bulk insert test hike (updated)",
+        trailIds: [replacementTrailId],
+        waypoints: waypoints.slice(0, 5)
+      })
+    });
+    assert.equal(updated.status, 200);
+    const refetched = await request(`/api/plans/${createdPlan.id}`);
+    const updatedPlan = await refetched.json();
+    assert.deepEqual(updatedPlan.selectedTrails.map((trail) => trail.id), [replacementTrailId]);
+    assert.deepEqual(updatedPlan.waypoints.map((waypoint) => waypoint.id),
+      waypoints.slice(0, 5).map((waypoint) => waypoint.id));
+    const remainingWaypoints = await db.query(
+      "SELECT 1 FROM waypoints WHERE plan_id = $1",
+      [createdPlan.id]
+    );
+    assert.equal(remainingWaypoints.rowCount, 5);
+  } finally {
+    await db.query("DELETE FROM trails WHERE id = $1", [replacementTrailId]);
+  }
+
+  } finally {
+    await db.query("DELETE FROM plans WHERE id = $1", [createdPlan.id]);
+    await db.query(
+      "DELETE FROM plan_owner_tokens WHERE owner_token_hash = $1",
+      [createHash("sha256").update(bulkToken).digest("hex")]
+    );
+  }
 });
 
 test("plan access tokens can be rotated and revoked", async () => {

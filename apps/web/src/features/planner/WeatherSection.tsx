@@ -1,12 +1,12 @@
 import type { ReactElement } from "react";
-import type { RoutePreview, WaypointInput, WeatherReport } from "@openhike/shared";
+import type { WeatherReport } from "@openhike/shared";
 import {
   formatPrecipitation,
   formatTemperature,
   formatWindSpeed,
   type UnitSystem
 } from "../settings/units";
-import { localDateString, plannedWeatherPoints, weatherDescription } from "./planner-helpers";
+import { localDateString, weatherDescription } from "./planner-helpers";
 
 export interface WeatherReportEntry {
   label: string;
@@ -14,8 +14,9 @@ export interface WeatherReportEntry {
 }
 
 interface WeatherSectionProps {
-  route: RoutePreview | null;
-  waypoints: WaypointInput[];
+  // The parent computes the planned weather points (for fetching) and passes only
+  // the count, so this component never duplicates that computation.
+  plannedPointCount: number;
   weatherDate: string;
   weatherTime: string;
   weatherReports: WeatherReportEntry[];
@@ -26,8 +27,7 @@ interface WeatherSectionProps {
 }
 
 export function WeatherSection({
-  route,
-  waypoints,
+  plannedPointCount,
   weatherDate,
   weatherTime,
   weatherReports,
@@ -36,7 +36,6 @@ export function WeatherSection({
   onDateChange,
   onTimeChange
 }: WeatherSectionProps): ReactElement {
-  const weatherPoints = plannedWeatherPoints(route, waypoints, weatherDate, weatherTime);
   return (
     <section className="weather-section">
       <div className="section-title"><h2>Local weather</h2></div>
@@ -60,7 +59,7 @@ export function WeatherSection({
       ) : weatherError ? (
         <p className="weather-error" role="status">{weatherError}</p>
       ) : (
-        <p className="muted-copy">{weatherPoints.length ? "Loading forecast…" : "Add a waypoint to see local weather."}</p>
+        <p className="muted-copy">{plannedPointCount > 0 ? "Loading forecast…" : "Add a waypoint to see local weather."}</p>
       )}
     </section>
   );

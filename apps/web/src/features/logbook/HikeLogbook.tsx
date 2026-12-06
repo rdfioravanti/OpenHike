@@ -2,19 +2,14 @@ import { useEffect, useState } from "react";
 import type { HikeLogEntry, HikeLogSummary } from "@openhike/shared";
 import { api } from "../../api/client";
 import { oidcConfigured, oidcUserManager } from "../../auth/oidc";
+import { localDateString } from "../planner/planner-helpers";
 import {
   formatDistance,
-  formatElevation,
   parseDisplayMeasurement,
   type UnitSystem
 } from "../settings/units";
 
 const maxGpxBytes = 5 * 1024 * 1024;
-
-function localDate(): string {
-  const date = new Date();
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
 
 interface HikeLogbookProps {
   unitSystem: UnitSystem;
@@ -25,7 +20,7 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
   const [accountName, setAccountName] = useState("");
   const [entries, setEntries] = useState<HikeLogSummary[]>([]);
   const [selectedEntry, setSelectedEntry] = useState<HikeLogEntry | null>(null);
-  const [hikedOn, setHikedOn] = useState(localDate);
+  const [hikedOn, setHikedOn] = useState(() => localDateString(new Date()));
   const [name, setName] = useState("");
   const [distance, setDistance] = useState("");
   const [ascent, setAscent] = useState("");

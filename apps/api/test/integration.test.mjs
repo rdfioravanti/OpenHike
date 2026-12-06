@@ -10,8 +10,28 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import pg from "pg";
 import { databaseConnectionOptions } from "../dist/db/ssl.js";
 
-const port = Number(process.env.API_PORT ?? 3101);
-const baseUrl = `http://127.0.0.1:${port}`;
+// The integration suite spawns its own API instance, so it must not inherit API_PORT from
+// .env (that value targets the dev/production server and would collide with a running dev
+// server, causing tests to silently exercise the wrong instance). A free port is chosen at
+// runtime in before() instead, so the suite never collides with anything already listening.
+let port = 0;
+let baseUrl = "";
+
+// Ask the OS for an unused TCP port by binding a throwaway listener to port 0 and reading
+// back the assigned number. There is an inherent race between closing this listener and the
+// spawned API claiming the port, but it is negligible for a test harness: the window is
+// microseconds and nothing else in this environment is racing for ephemeral ports.
+async function getFreePort() {
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const address = probe.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Could not determine a free port for the test API server.");
+  }
+  const { port: freePort } = address;
+  await new Promise((resolve, reject) => probe.close((error) => (error ? reject(error) : resolve())));
+  return freePort;
+}
 const databaseUrl = process.env.DATABASE_URL;
 const ownerToken = `${randomUUID()}${randomUUID()}`;
 const ownerTokenHash = createHash("sha256").update(ownerToken).digest("hex");
@@ -37,11 +57,13 @@ let valhallaTraceCalls = 0;
 let valhallaMockRoadClass = "trunk";
 let valhallaMockRoadUse = "road";
 let valhallaMockRoadDetourAvailable = true;
+let valhallaMockHeightSamples = null;
 let valhallaMockRouteError = null;
 let valhallaMockRouteDelayMs = 0;
 let valhallaMockMalformedRouteResponse = false;
 let geocodingMockResponseMode = "normal";
 let weatherMockResponseMode = "normal";
+let weatherMockTimezone = "UTC";
 let oidcDiscoveryMockResponseMode = "normal";
 let signingKey;
 let signingJwk;
@@ -50,11 +72,13 @@ afterEach(() => {
   valhallaMockRoadClass = "trunk";
   valhallaMockRoadUse = "road";
   valhallaMockRoadDetourAvailable = true;
+  valhallaMockHeightSamples = null;
   valhallaMockRouteError = null;
   valhallaMockRouteDelayMs = 0;
   valhallaMockMalformedRouteResponse = false;
   geocodingMockResponseMode = "normal";
   weatherMockResponseMode = "normal";
+  weatherMockTimezone = "UTC";
   oidcDiscoveryMockResponseMode = "normal";
 });
 
@@ -175,6 +199,12 @@ test("database URL options cannot weaken required TLS verification", () => {
 before(async () => {
   assert.ok(databaseUrl, "DATABASE_URL is required for API integration tests.");
   assert.ok(db, "Database test pool was not initialized.");
+
+  // Pick the API port before anything else: the spawned server and every request() call
+  // below depend on it. Tests only run after this hook completes, so baseUrl is always
+  // set by the time any fetch happens.
+  port = await getFreePort();
+  baseUrl = `http://127.0.0.1:${port}`;
   await db.query(
     `INSERT INTO trails (id, name, description, difficulty, source, source_url, source_license, geom)
      VALUES ($1, 'Integration Test Trail', 'Test fixture', 'easy', 'integration-test',
@@ -338,7 +368,7 @@ before(async () => {
         body.resample_distance === 100 && body.shape.length >= 2;
       outgoing.writeHead(200, { "Content-Type": "application/json" });
       outgoing.end(JSON.stringify({
-        range_height: [[0, 100], [1112, 145]]
+        range_height: valhallaMockHeightSamples ?? [[0, 100], [1112, 145]]
       }));
       return;
     }
@@ -358,7 +388,7 @@ before(async () => {
       );
       outgoing.writeHead(200, { "Content-Type": "application/json" });
       outgoing.end(JSON.stringify({
-        timezone: "UTC",
+        timezone: weatherMockTimezone,
         daily: {
           time: [today],
           sunrise: [`${today}T06:05`],
@@ -617,6 +647,61 @@ test("Valhalla road restrictions and route errors are surfaced", async () => {
   assert.equal(filteredLocalRoadPreference.status, 200);
   assert.match(filteredLocalRoadResult.warnings[0], /filtered using OpenStreetMap road tags/);
 
+  // Road classes Valhalla has added in newer releases (or that this app's enum has
+  // never seen) must not break routing: an unknown class is simply not a local road.
+  valhallaMockRoadClass = "motorway_link";
+  const unknownRoadClass = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ],
+      roadPreference: "local_roads"
+    })
+  });
+  assert.equal(unknownRoadClass.status, 200);
+  const unknownRoadClassResult = await unknownRoadClass.json();
+  assert.match(unknownRoadClassResult.warnings[0], /filtered using OpenStreetMap road tags/);
+
+  // Partial elevation coverage: null samples where the DEM has no data are skipped,
+  // so the profile and climb totals still come from the known samples.
+  valhallaMockHeightSamples = [[0, 100], [370, null], [742, 160], [1112, null]];
+  const partialElevationRoute = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ]
+    })
+  });
+  assert.equal(partialElevationRoute.status, 200);
+  const partialElevation = await partialElevationRoute.json();
+  assert.deepEqual(partialElevation.elevationProfile, [
+    { distanceMeters: 0, elevationMeters: 100 },
+    { distanceMeters: 742, elevationMeters: 160 }
+  ]);
+  assert.equal(partialElevation.ascentMeters, 60);
+  assert.equal(partialElevation.descentMeters, 0);
+
+  // Elevation data that is entirely missing keeps the null ascent/descent contract.
+  valhallaMockHeightSamples = [[0, null], [556, null], [1112, null]];
+  const noElevationRoute = await request("/api/routes/preview", {
+    method: "POST",
+    body: JSON.stringify({
+      stops: [
+        { latitude: 0, longitude: 0 },
+        { latitude: 0, longitude: 0.01 }
+      ]
+    })
+  });
+  assert.equal(noElevationRoute.status, 200);
+  const noElevation = await noElevationRoute.json();
+  assert.deepEqual(noElevation.elevationProfile, []);
+  assert.equal(noElevation.ascentMeters, null);
+  assert.equal(noElevation.descentMeters, null);
+
   const traceCallsBeforeHighways = valhallaTraceCalls;
   const highwaysPreference = await request("/api/routes/preview", {
     method: "POST",
@@ -697,6 +782,27 @@ test("weather endpoint validates dates and returns forecast values", async () =>
   assert.equal(weather.sunriseTime, "06:05");
   assert.equal(weather.sunsetTime, "19:45");
   assert.equal((await request(`/api/weather?latitude=42&longitude=-71&date=${today}&time=25%3A00`)).status, 400);
+});
+
+test("weather selects the nearest hour using local wall-clock times", async () => {
+  // The provider returns hourly timestamps in the location's local timezone;
+  // the requested date/time are local wall-clock values. A non-UTC timezone
+  // label must not shift which hour is selected.
+  weatherMockTimezone = "America/New_York";
+  const response = await request(
+    `/api/weather?latitude=42&longitude=-71&date=${today}&time=08%3A45`
+  );
+  assert.equal(response.status, 200);
+  const weather = await response.json();
+  assert.equal(weather.timezone, "America/New_York");
+  assert.equal(weather.forecastTime, "09:00", "08:45 is nearest to the 09:00 local hour");
+
+  const exactResponse = await request(
+    `/api/weather?latitude=42.5&longitude=-71.5&date=${today}&time=14%3A00`
+  );
+  assert.equal(exactResponse.status, 200);
+  const exactWeather = await exactResponse.json();
+  assert.equal(exactWeather.forecastTime, "14:00");
 });
 
 test("weather and geocoding map upstream failures to API errors", async () => {
@@ -888,6 +994,8 @@ test("logbook data is private, encrypted, and safely imported/exported", async (
 });
 
 test("private and public plans persist and enforce access rules", async () => {
+  // Plans from earlier runs of this suite share the owner token hash, so start clean.
+  await db.query("DELETE FROM plans WHERE owner_token_hash = $1", [ownerTokenHash]);
   const loopRoute = await createLoopRouteFixture();
   const waypointId = randomUUID();
   const privatePlan = {
@@ -940,7 +1048,36 @@ test("private and public plans persist and enforce access rules", async () => {
   assert.equal(savedPrivate.route.trailCoveragePercent, 100);
   assert.equal(savedPrivate.route.isLoop, true);
   const privatePlanList = await request("/api/plans", { token: ownerToken });
-  assert.equal((await privatePlanList.json())[0].name, privatePlan.name);
+  assert.equal(privatePlanList.status, 200);
+  const privatePlanPage = await privatePlanList.json();
+  assert.equal(Array.isArray(privatePlanPage.plans), true);
+  assert.equal(privatePlanPage.plans[0].name, privatePlan.name);
+  assert.equal(privatePlanPage.nextOffset, null);
+
+  const invalidPagination = await request("/api/plans?limit=0", { token: ownerToken });
+  assert.equal(invalidPagination.status, 400);
+  const negativeOffset = await request("/api/plans?offset=-1", { token: ownerToken });
+  assert.equal(negativeOffset.status, 400);
+
+  // The pagination walk needs more than one plan for this owner, so create a second private plan.
+  const extraPrivatePlan = { ...privatePlan, name: "Second private hike" };
+  const createExtra = await request("/api/plans", {
+    method: "POST",
+    token: ownerToken,
+    body: JSON.stringify(extraPrivatePlan)
+  });
+  assert.equal(createExtra.status, 201);
+  const createdExtra = await createExtra.json();
+
+  const limitedPage = await request("/api/plans?limit=1&offset=0", { token: ownerToken });
+  assert.equal(limitedPage.status, 200);
+  const limited = await limitedPage.json();
+  assert.equal(limited.plans.length, 1);
+  assert.equal(typeof limited.nextOffset, "number");
+  const secondPage = await request(`/api/plans?limit=1&offset=${limited.nextOffset}`, { token: ownerToken });
+  const second = await secondPage.json();
+  assert.equal(second.plans.length, 1);
+  assert.notEqual(second.plans[0].id, limited.plans[0].id);
 
   const updatePrivate = await request(`/api/plans/${createdPrivate.id}`, {
     method: "PUT",
@@ -982,6 +1119,179 @@ test("private and public plans persist and enforce access rules", async () => {
     body: JSON.stringify({ ...publicPlan, name: "" })
   });
   assert.equal(invalidPlan.status, 400);
+
+  const deleteWithoutToken = await request(`/api/plans/${createdPrivate.id}`, { method: "DELETE" });
+  assert.equal(deleteWithoutToken.status, 401);
+  const deleteWithWrongToken = await request(`/api/plans/${createdPrivate.id}`, {
+    method: "DELETE",
+    token: randomUUID() + randomUUID()
+  });
+  assert.equal(deleteWithWrongToken.status, 404);
+  const deleteInvalidId = await request("/api/plans/not-a-uuid", {
+    method: "DELETE",
+    token: ownerToken
+  });
+  assert.equal(deleteInvalidId.status, 400);
+
+  const deleted = await request(`/api/plans/${createdPrivate.id}`, {
+    method: "DELETE",
+    token: ownerToken
+  });
+  assert.equal(deleted.status, 204);
+  const afterDelete = await request(`/api/plans/${createdPrivate.id}`, { token: ownerToken });
+  assert.equal(afterDelete.status, 404);
+  const deletedAgain = await request(`/api/plans/${createdPrivate.id}`, {
+    method: "DELETE",
+    token: ownerToken
+  });
+  assert.equal(deletedAgain.status, 404);
+  assert.equal((await db.query("SELECT 1 FROM waypoints WHERE plan_id = $1", [createdPrivate.id])).rowCount, 0);
+
+  const deleteExtra = await request(`/api/plans/${createdExtra.id}`, {
+    method: "DELETE",
+    token: ownerToken
+  });
+  assert.equal(deleteExtra.status, 204);
+
+  const deletePublicByOwner = await request(`/api/plans/${createdPublic.id}`, {
+    method: "DELETE",
+    token: ownerToken
+  });
+  assert.equal(deletePublicByOwner.status, 204);
+});
+
+test("plan access tokens can be rotated and revoked", async () => {
+  // Use a dedicated token so revoking it cannot touch plans from other tests.
+  const rotationToken = `${randomUUID()}${randomUUID()}`;
+  const rotationTokenHash = createHash("sha256").update(rotationToken).digest("hex");
+  await db.query("DELETE FROM plans WHERE owner_token_hash = $1", [rotationTokenHash]);
+  await db.query("DELETE FROM plan_owner_tokens WHERE owner_token_hash = $1", [rotationTokenHash]);
+
+  const loopRoute = await createLoopRouteFixture();
+  const rotatePlan = {
+    name: "Rotation test hike",
+    isPublic: false,
+    trailIds: [],
+    route: loopRoute,
+    waypoints: []
+  };
+  const created = await request("/api/plans", {
+    method: "POST",
+    token: rotationToken,
+    body: JSON.stringify(rotatePlan)
+  });
+  assert.equal(created.status, 201);
+  const createdPlan = await created.json();
+
+  // An unknown token (no plans, no rotation record) cannot migrate: there is nothing
+  // recorded for it to take over.
+  const migrateUnknown = await request("/api/plans/migrate-token", {
+    method: "POST",
+    token: randomUUID() + randomUUID(),
+    body: JSON.stringify({ newToken: `${randomUUID()}${randomUUID()}` })
+  });
+  assert.equal(migrateUnknown.status, 401);
+  assert.match((await migrateUnknown.json()).error, /no migration record/i);
+
+  // Revoking the current token deletes its plans and records the hash as revoked.
+  const revoke = await request("/api/plans/revoke-token", {
+    method: "POST",
+    token: rotationToken
+  });
+  assert.equal(revoke.status, 200);
+  assert.equal((await revoke.json()).deletedPlans, 1);
+  const revokedRow = await db.query(
+    "SELECT revoked FROM plan_owner_tokens WHERE owner_token_hash = $1",
+    [rotationTokenHash]
+  );
+  assert.equal(revokedRow.rows[0].revoked, true);
+
+  // The revoked token is denied everywhere: listing, fetching, migrating.
+  const listAfterRevoke = await request("/api/plans", { token: rotationToken });
+  assert.equal(listAfterRevoke.status, 401);
+  assert.match((await listAfterRevoke.json()).error, /revoked/i);
+  const migrateRevoked = await request("/api/plans/migrate-token", {
+    method: "POST",
+    token: rotationToken,
+    body: JSON.stringify({ newToken: `${randomUUID()}${randomUUID()}` })
+  });
+  assert.equal(migrateRevoked.status, 401);
+  assert.match((await migrateRevoked.json()).error, /revoked/i);
+
+  // A fresh token with no plans cannot migrate: it has no rotation record, so
+  // there is nothing for a second token to take over.
+  const brandNewToken = `${randomUUID()}${randomUUID()}`;
+  const migrateNoPlans = await request("/api/plans/migrate-token", {
+    method: "POST",
+    token: brandNewToken,
+    body: JSON.stringify({ newToken: `${randomUUID()}${randomUUID()}` })
+  });
+  assert.equal(migrateNoPlans.status, 401);
+  assert.match((await migrateNoPlans.json()).error, /no migration record/i);
+
+  // A fresh token with a private plan can rotate to a second token; the plan moves
+  // over intact (re-encrypted under the new hash) and the old one becomes rotated-out.
+  const firstToken = `${randomUUID()}${randomUUID()}`;
+  const firstTokenHash = createHash("sha256").update(firstToken).digest("hex");
+  const secondToken = `${randomUUID()}${randomUUID()}`;
+  const createdAgain = await request("/api/plans", {
+    method: "POST",
+    token: firstToken,
+    body: JSON.stringify(rotatePlan)
+  });
+  assert.equal(createdAgain.status, 201);
+  const rotatedPlan = await createdAgain.json();
+
+  const migrate = await request("/api/plans/migrate-token", {
+    method: "POST",
+    token: firstToken,
+    body: JSON.stringify({ newToken: secondToken })
+  });
+  assert.equal(migrate.status, 200);
+  assert.equal((await migrate.json()).migratedPlans, 1);
+
+  // The plan is fully readable under the new token, including its encrypted payload.
+  const readWithNew = await request(`/api/plans/${rotatedPlan.id}`, { token: secondToken });
+  assert.equal(readWithNew.status, 200);
+  assert.equal((await readWithNew.json()).name, rotatePlan.name);
+  const listWithNew = await request("/api/plans", { token: secondToken });
+  assert.equal((await listWithNew.json()).plans[0].name, rotatePlan.name);
+
+  // The old token no longer owns anything: it is denied for reads and can no longer
+  // migrate (its plans belong to the token that took them over).
+  const listWithOld = await request("/api/plans", { token: firstToken });
+  assert.equal(listWithOld.status, 401);
+  assert.match((await listWithOld.json()).error, /rotated/i);
+  const readWithOld = await request(`/api/plans/${rotatedPlan.id}`, { token: firstToken });
+  assert.equal(readWithOld.status, 404);
+
+  // Migration requires a valid replacement token. Use secondToken, which still owns
+  // the migrated plan and is therefore allowed to migrate.
+  const migrateBadBody = await request("/api/plans/migrate-token", {
+    method: "POST",
+    token: secondToken,
+    body: JSON.stringify({ newToken: "short" })
+  });
+  assert.equal(migrateBadBody.status, 400);
+
+  // Revoking the second token deletes the migrated plan. The first token is now
+  // rotated-out (it owns no plans), so it can no longer migrate either.
+  const revokeSecond = await request("/api/plans/revoke-token", {
+    method: "POST",
+    token: secondToken
+  });
+  assert.equal(revokeSecond.status, 200);
+  assert.equal((await revokeSecond.json()).deletedPlans, 1);
+  const migrateAfterRevoke = await request("/api/plans/migrate-token", {
+    method: "POST",
+    token: firstToken,
+    body: JSON.stringify({ newToken: `${randomUUID()}${randomUUID()}` })
+  });
+  assert.equal(migrateAfterRevoke.status, 401);
+
+  await db.query("DELETE FROM plan_owner_tokens WHERE owner_token_hash = ANY($1::text[])", [
+    [rotationTokenHash, firstTokenHash]
+  ]);
 });
 
 test("legacy private plan migration requires encryption and preserves data", async () => {

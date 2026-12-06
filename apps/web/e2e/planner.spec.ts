@@ -80,7 +80,7 @@ async function mockApplicationApis(page: Page) {
         authenticationConfigured: false
       });
     } else if (url.pathname === "/api/plans" && request.method() === "GET") {
-      await respondJson(route, []);
+      await respondJson(route, { plans: [], nextOffset: null });
     } else if (url.pathname === "/api/trails") {
       await respondJson(route, { type: "FeatureCollection", features: [] });
     } else if (url.pathname === "/api/geocoding/search") {

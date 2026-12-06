@@ -126,6 +126,10 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
 .primary-button:disabled { opacity: .5; cursor: not-allowed; }
 .secondary-button { width: 100%; height: 36px; margin-top: 8px; border: 1px solid #dfe7e0; border-radius: 8px; background: white; color: var(--green); font-size: 11px; font-weight: 700; }
 .secondary-button:hover { background: #f3f8f4; }
+.saved-token-actions { display: flex; gap: 8px; margin-top: 8px; }
+.saved-token-actions .secondary-button, .saved-token-actions .danger-button { width: auto; flex: 1; margin-top: 0; padding: 0 10px; }
+.danger-button { height: 36px; border: 1px solid #e4c8c4; border-radius: 8px; background: white; color: #9c3a2e; font-size: 11px; font-weight: 700; }
+.danger-button:hover { background: #fbf1ef; }
 .saved-section { margin-top: 26px; padding-top: 20px; border-top: 1px solid var(--border); }
 .logbook-section { margin-top: 26px; padding-top: 20px; border-top: 1px solid var(--border); }
 .logbook-section > .field-label { margin-top: 11px; }
@@ -174,7 +178,10 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
 .route-preference-label { margin-top: 12px; }
 .muted-copy { margin: 12px 0 0; color: #89938d; font-size: 12px; line-height: 1.5; }
 .saved-list li + li { border-top: 1px solid #f0f2ef; }
+.saved-list li { display: flex; align-items: center; gap: 4px; }
 .saved-plan { width: 100%; display: flex; align-items: center; gap: 8px; padding: 11px 1px; border: 0; background: transparent; text-align: left; }
+.saved-plan-delete { flex: 0 0 auto; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: #a4b0a7; font-size: 11px; cursor: pointer; }
+.saved-plan-delete:hover { background: #fff1ed; color: #a3412d; }
 .saved-plan:hover .saved-plan-name { color: var(--green); }
 .saved-plan-icon { color: var(--green); font-size: 14px; }
 .saved-plan-name { flex: 1; overflow: hidden; color: #35443b; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
@@ -284,7 +291,11 @@ h1 { margin-bottom: 0; font-size: 23px; letter-spacing: -0.8px; }
   .empty-waypoints { color: #a4b0a7; }
   .switch > span { background: #39463e; }
   .secondary-button { border-color: #3a4b40; }
+  .danger-button { border-color: #5c3a34; background: transparent; color: #e2988c; }
+  .danger-button:hover { background: #3a241f; }
   .saved-list li + li { border-color: #2c3931; }
+  .saved-plan-delete { color: #8a968e; }
+  .saved-plan-delete:hover { background: #3a241f; color: #ffb4a2; }
   .public-label { color: #9bd5b1; }
   .logbook-account, .logbook-entry { color: #dbe5de; }
   .logbook-list > li { border-color: #2c3931; }

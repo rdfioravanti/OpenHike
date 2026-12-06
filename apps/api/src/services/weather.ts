@@ -73,18 +73,28 @@ export async function getWeatherReport(
   if (!parsed.success) throw new WeatherProviderError("The weather provider returned an unsupported forecast.");
 
   const { hourly, timezone } = parsed.data;
-  const target = Date.parse(`${forecastDate}T${forecastTime}:00Z`);
+  // The provider returns hourly timestamps in the location's local timezone
+  // (timezone=auto), and the requested date/time are local wall-clock values.
+  // Comparing them as UTC instant strings is order-preserving within one
+  // calendar day, so a plain lexicographic comparison selects the nearest
+  // local hour without misparsing anything as a UTC instant.
   const candidateIndexes = hourly.time
     .map((time, index) => ({ time, index }))
     .filter(({ time }) => time.startsWith(`${forecastDate}T`));
   if (candidateIndexes.length === 0) {
     throw new ForecastUnavailableError("A forecast is not available for that date.");
   }
-  const selected = candidateIndexes.reduce((nearest, candidate) => {
-    const nearestDistance = Math.abs(Date.parse(`${nearest.time}:00Z`) - target);
-    const candidateDistance = Math.abs(Date.parse(`${candidate.time}:00Z`) - target);
-    return candidateDistance < nearestDistance ? candidate : nearest;
-  });
+  const targetTime = `${forecastDate}T${forecastTime}:00`;
+  const timeDistance = (time: string) => {
+    const hours = Number(time.slice(11, 13));
+    const minutes = Number(time.slice(14, 16));
+    const targetHours = Number(forecastTime.slice(0, 2));
+    const targetMinutes = Number(forecastTime.slice(3, 5));
+    return Math.abs((hours * 60 + minutes) - (targetHours * 60 + targetMinutes));
+  };
+  const selected = candidateIndexes.reduce((nearest, candidate) =>
+    timeDistance(candidate.time) < timeDistance(nearest.time) ? candidate : nearest
+  );
   if (!selected) throw new ForecastUnavailableError("A forecast is not available for that date.");
   const index = selected.index;
   const dailyIndex = parsed.data.daily?.time.indexOf(forecastDate) ?? -1;

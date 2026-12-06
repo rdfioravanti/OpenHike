@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export { distanceBetweenCoordinatesMeters } from "./geo.js";
+
 export const coordinateSchema = z.object({
   latitude: z.number().min(-90).max(90),
   longitude: z.number().min(-180).max(180)
@@ -191,6 +193,11 @@ export interface PlanSummary {
   name: string;
   isPublic: boolean;
   updatedAt: string;
+}
+
+export interface PlanPage {
+  plans: PlanSummary[];
+  nextOffset: number | null;
 }
 
 export interface TrailSelection {

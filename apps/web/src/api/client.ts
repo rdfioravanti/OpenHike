@@ -1,5 +1,6 @@
 import type {
   PlanInput,
+  PlanPage,
   PlanSummary,
   RoutePreview,
   RouteRoadPreference,
@@ -37,6 +38,38 @@ function getOwnerToken(): string {
     localStorage.setItem(ownerTokenKey, token);
   }
   return token;
+}
+
+// A rotated-out token can still migrate its stored plans to a new one. Revoked or
+// unknown tokens are cleared so the next request starts a fresh identity.
+async function rotateOwnerToken(): Promise<string> {
+  const oldToken = getOwnerToken();
+  const newToken = crypto.randomUUID() + crypto.randomUUID();
+  try {
+    await request<{ migratedPlans: number }>("/api/plans/migrate-token", {
+      method: "POST",
+      body: JSON.stringify({ newToken })
+    }, oldToken);
+    localStorage.setItem(ownerTokenKey, newToken);
+    return newToken;
+  } catch (error) {
+    if (error instanceof Error && /revoked/i.test(error.message)) {
+      localStorage.removeItem(ownerTokenKey);
+    }
+    throw error;
+  }
+}
+
+// Revoking deletes the plans owned by the current token and permanently denies it.
+async function revokeOwnerToken(): Promise<void> {
+  const token = getOwnerToken();
+  try {
+    await request<{ deletedPlans: number }>("/api/plans/revoke-token", {
+      method: "POST"
+    }, token);
+  } finally {
+    localStorage.removeItem(ownerTokenKey);
+  }
 }
 
 async function request<T>(
@@ -77,9 +110,17 @@ export const api = {
       { signal }
     );
   },
-  getPlans() {
-    return request<PlanSummary[]>("/api/plans", {}, getOwnerToken());
+  async getPlans(offset = 0, limit = 50): Promise<PlanPage> {
+    const query = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+    return request<PlanPage>(`/api/plans?${query}`, {}, getOwnerToken());
   },
+  deletePlan(id: string) {
+    return request<void>(`/api/plans/${encodeURIComponent(id)}`, {
+      method: "DELETE"
+    }, getOwnerToken());
+  },
+  rotateOwnerToken,
+  revokeOwnerToken,
   getPlan(id: string) {
     return request<SavedPlan>(`/api/plans/${encodeURIComponent(id)}`, {}, getOwnerToken());
   },

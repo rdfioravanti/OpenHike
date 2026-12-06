@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import maplibregl, { type GeoJSONSource, type Map as MapLibreMap, type Marker } from "maplibre-gl";
-import type {
-  Coordinate,
-  PlaceSearchResult,
-  RoutePreview,
-  TrailFeatureCollection,
-  TrailSelection,
-  WaypointInput
+import {
+  distanceBetweenCoordinatesMeters,
+  type Coordinate,
+  type PlaceSearchResult,
+  type RoutePreview,
+  type TrailFeatureCollection,
+  type TrailSelection,
+  type WaypointInput
 } from "@openhike/shared";
 import { PlaceSearch } from "./PlaceSearch";
 import { formatDistance, type UnitSystem } from "../settings/units";
@@ -129,19 +130,6 @@ function draftTrailPointCollection(coordinates: Coordinate[]) {
       };
     })
   };
-}
-
-function distanceBetweenCoordinatesMeters(first: number[], second: number[]): number {
-  const radians = (degrees: number) => degrees * Math.PI / 180;
-  const [firstLongitude, firstLatitude] = first;
-  const [secondLongitude, secondLatitude] = second;
-  const latitudeDelta = radians(secondLatitude - firstLatitude);
-  const longitudeDelta = radians(secondLongitude - firstLongitude);
-  const a = Math.sin(latitudeDelta / 2) ** 2 +
-    Math.cos(radians(firstLatitude)) * Math.cos(radians(secondLatitude)) *
-    Math.sin(longitudeDelta / 2) ** 2;
-  const clampedA = Math.min(1, Math.max(0, a));
-  return 6_371_000 * 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1 - clampedA));
 }
 
 function routeCoordinateAtDistance(

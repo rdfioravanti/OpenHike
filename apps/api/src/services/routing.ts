@@ -1,8 +1,9 @@
 import { z } from "zod";
-import type {
-  RoutePreview,
-  RoutePreviewInput,
-  RouteRoadPreference
+import {
+  distanceBetweenCoordinatesMeters,
+  type RoutePreview,
+  type RoutePreviewInput,
+  type RouteRoadPreference
 } from "@openhike/shared";
 import { env } from "../config.js";
 
@@ -53,16 +54,10 @@ const valhallaHeightResponseSchema = z.object({
 
 const valhallaTraceAttributesResponseSchema = z.object({
   edges: z.array(z.object({
-    road_class: z.enum([
-      "motorway",
-      "trunk",
-      "primary",
-      "secondary",
-      "tertiary",
-      "unclassified",
-      "residential",
-      "service_other"
-    ]),
+    // Valhalla's road_class enum has grown across releases (e.g. "motorway_link",
+    // "living_street"); unknown values are kept as-is so a new class never breaks
+    // routing outright — it is simply treated as not-locally-restricted.
+    road_class: z.string().trim().min(1).max(64),
     use: z.string().min(1),
     begin_shape_index: z.number().int().nonnegative(),
     end_shape_index: z.number().int().nonnegative()
@@ -119,12 +114,36 @@ function isRoadAllowed(
   return preference === "local_roads" && localRoadClasses.has(edge.road_class);
 }
 
-function routeRestrictionError(preference: RouteRoadPreference): RoutingProviderError {
-  return new RoutingProviderError(
-    preference === "paths"
-      ? "No route using only mapped trails and pedestrian paths was found. Try allowing local roads or adjust the waypoints."
-      : "No route avoiding motorway, trunk, and primary road segments was found. Try allowing highways or adjust the waypoints."
-  );
+// Why the restriction loop gave up. Each caller passes the reason so the message can
+// point at the most likely fix instead of repeating one generic sentence.
+type RestrictionFailureReason =
+  // Valhalla rejected the request outright once exclusions were added (HTTP 400).
+  | "rejected_with_exclusions"
+  // The loop ran out of attempts while restricted segments kept reappearing.
+  | "attempts_exhausted"
+  // Adding the next batch of exclusions would exceed maxExcludedRoadLocations.
+  | "exclusion_cap_reached";
+
+function routeRestrictionError(
+  preference: RouteRoadPreference,
+  reason: RestrictionFailureReason
+): RoutingProviderError {
+  const leading = preference === "paths"
+    ? "No route using only mapped trails and pedestrian paths was found."
+    : "No route avoiding motorway, trunk, and primary road segments was found.";
+
+  // The detour cases (exclusion cap / attempts exhausted) are what a user hits when the
+  // map data forces a long way around — e.g. a one-way or access-restricted segment that
+  // makes the direct trail unusable in one direction. Explain that and steer toward local
+  // roads, which is usually the practical fix. The rejection case is rarer and more about
+  // the excluded waypoints themselves.
+  const detail = reason === "rejected_with_exclusions"
+    ? "The router rejected the route after segments were excluded. Try adjusting the waypoints or allowing local roads."
+    : preference === "paths"
+      ? "The map data may contain one-way or access-restricted segments that force a long detour off the trails. Allowing local roads is the most likely fix; you can also adjust the waypoints."
+      : "The map data may contain one-way or access-restricted segments that force a long detour onto highways. Allowing highways is the most likely fix; you can also adjust the waypoints.";
+
+  return new RoutingProviderError(`${leading} ${detail}`);
 }
 
 function restrictionLocations(
@@ -160,18 +179,6 @@ function restrictionLocations(
   }
 
   return locations;
-}
-
-function distanceBetweenMeters(first: number[], second: number[]): number {
-  const radians = (degrees: number) => degrees * Math.PI / 180;
-  const [firstLon, firstLat] = first;
-  const [secondLon, secondLat] = second;
-  const latitudeDelta = radians(secondLat - firstLat);
-  const longitudeDelta = radians(secondLon - firstLon);
-  const a = Math.sin(latitudeDelta / 2) ** 2 +
-    Math.cos(radians(firstLat)) * Math.cos(radians(secondLat)) *
-    Math.sin(longitudeDelta / 2) ** 2;
-  return 6_371_000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 function decodePolyline6(encoded: string): number[][] {
@@ -306,7 +313,7 @@ async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePrev
         excludedLocations.length > 0 &&
         !cause.isDistanceLimit
       ) {
-        throw routeRestrictionError(input.roadPreference);
+        throw routeRestrictionError(input.roadPreference, "rejected_with_exclusions");
       }
       throw cause;
     }
@@ -363,7 +370,7 @@ async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePrev
       break;
     }
     if (attempt === maxRouteRestrictionAttempts - 1) {
-      throw routeRestrictionError(input.roadPreference);
+      throw routeRestrictionError(input.roadPreference, "attempts_exhausted");
     }
 
     const newLocations = restrictionLocations(
@@ -375,18 +382,18 @@ async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePrev
       newLocations.length === 0 ||
       excludedLocations.length + newLocations.length > maxExcludedRoadLocations
     ) {
-      throw routeRestrictionError(input.roadPreference);
+      throw routeRestrictionError(input.roadPreference, "exclusion_cap_reached");
     }
     excludedLocations.push(...newLocations);
   }
 
-  if (!routeResult) throw routeRestrictionError(input.roadPreference);
+  if (!routeResult) throw routeRestrictionError(input.roadPreference, "attempts_exhausted");
 
   const warnings = routeResult.trip.locations
     ?.flatMap((location, index) => {
       const requested = input.stops[index];
       if (!requested) return [];
-      const snapDistance = distanceBetweenMeters(
+      const snapDistance = distanceBetweenCoordinatesMeters(
         [requested.longitude, requested.latitude],
         [location.lon, location.lat]
       );
@@ -418,14 +425,17 @@ async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePrev
   let elevationProfile: RoutePreview["elevationProfile"] = [];
   let ascentMeters: number | null = null;
   let descentMeters: number | null = null;
-  const completeHeightSamples = parsedHeight.data.range_height.filter(
+  const heightSamples = parsedHeight.data.range_height;
+  const knownHeightSamples = heightSamples.filter(
     (sample): sample is [number, number] => sample[1] !== null
   );
-  if (completeHeightSamples.length >= 2 &&
-      completeHeightSamples.length === parsedHeight.data.range_height.length) {
+  if (knownHeightSamples.length >= 2) {
+    // Gaps in the elevation data (null samples where no DEM coverage exists) are
+    // skipped: deltas between consecutive known samples still measure the real
+    // climb, so ascent and descent stay accurate even with partial coverage.
     let ascent = 0;
     let descent = 0;
-    const samples = completeHeightSamples.map(([distanceMeters, elevationMeters], index, all) => {
+    const samples = knownHeightSamples.map(([distanceMeters, elevationMeters], index, all) => {
       const previousElevation = index > 0 ? all[index - 1]?.[1] : null;
       if (previousElevation !== null && previousElevation !== undefined) {
         const delta = elevationMeters - previousElevation;

@@ -911,3 +911,60 @@ test("printing a route captures the map image without a preserved drawing buffer
   expect(imageSrc).toMatch(/^data:image\/png;base64,/);
   expect(imageSrc!.length).toBeGreaterThan(1_000);
 });
+
+test("the place search field stays opaque and its status messages share the results dropdown", async ({ page }) => {
+  await mockApplicationApis(page);
+  // The geocoding response is held back so the in-flight "Searching…" state is observable.
+  let releaseGeocode: (() => void) | undefined;
+  const geocodeReleased = new Promise<void>((resolve) => { releaseGeocode = resolve; });
+  await page.route(
+    (url) => apiPath(url) && url.pathname === "/api/geocoding/search",
+    async (route) => {
+      await geocodeReleased;
+      await respondJson(route, { results: [] });
+    }
+  );
+  await page.goto("/");
+
+  const search = page.getByRole("combobox", { name: "Search for a place or area" });
+  // The field floats over the map, so it must keep an opaque background in every theme —
+  // --control-bg is transparent in dark mode, and the field overrides it explicitly.
+  await expect(search).toHaveCSS("background-color", /rgb\(\d+, \d+, \d+\)/);
+
+  // While a search is in flight its status renders inside the dropdown chrome rather than
+  // as bare text over the terrain.
+  await search.fill("Nowhere");
+  const status = page.locator(".map-search-dropdown .map-search-status");
+  await expect(status).toHaveText("Searching…");
+  const dropdownBg = await page.locator(".map-search-dropdown").evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(dropdownBg).toMatch(/^rgb\(\d+, \d+, \d+\)$/);
+
+  // The finished empty state replaces the status inside the same dropdown.
+  releaseGeocode?.();
+  await expect(status).toHaveText("No places found. Try a nearby town or region.");
+  await expect(page.locator(".map-search-dropdown")).toBeVisible();
+
+  // Real results render in the same dropdown, with no bare status text left behind.
+  await page.route(
+    (url) => apiPath(url) && url.pathname === "/api/geocoding/search",
+    async (route) => {
+      const name = new URL(route.request().url()).searchParams.get("q") ?? "Test Place";
+      await respondJson(route, {
+        results: [{
+          id: 1,
+          name,
+          latitude: 42.35,
+          longitude: -71.06,
+          country: "United States",
+          countryCode: "US",
+          region: "Massachusetts",
+          featureCode: "PPL"
+        }]
+      });
+    }
+  );
+  await search.fill("Springfield");
+  const option = page.getByRole("option", { name: "Springfield" });
+  await expect(option).toBeVisible();
+  await expect(page.locator(".map-search-status")).toHaveCount(0);
+});

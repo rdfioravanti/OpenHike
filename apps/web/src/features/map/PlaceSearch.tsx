@@ -58,6 +58,10 @@ export function PlaceSearch({ canAddWaypoint, onGoToPlace, onAddWaypoint }: Plac
     onGoToPlace(place);
   };
 
+  // Status, error, and empty-state messages render in the same dropdown chrome as the
+  // results list so they stay readable over the map instead of floating as bare text.
+  const showStatus = loading || Boolean(error) || (!loading && !error && searchComplete && results.length === 0);
+
   return (
     <div className="map-search" role="search">
       <label className="sr-only" htmlFor="place-search">Search for a place or area</label>
@@ -73,7 +77,7 @@ export function PlaceSearch({ canAddWaypoint, onGoToPlace, onAddWaypoint }: Plac
         aria-autocomplete="list"
         aria-haspopup="listbox"
         aria-controls="place-search-results"
-        aria-expanded={results.length > 0}
+        aria-expanded={results.length > 0 || showStatus}
         onKeyDown={(event) => {
           if (event.key === "ArrowDown" && results.length > 0) {
             event.preventDefault();
@@ -87,43 +91,47 @@ export function PlaceSearch({ canAddWaypoint, onGoToPlace, onAddWaypoint }: Plac
           setSelectedPlace(null);
         }}
       />
-      {loading && <span className="map-search-status" role="status">Searching…</span>}
-      {error && <span className="map-search-error" role="alert">{error}</span>}
-      {!loading && !error && searchComplete && results.length === 0 && (
-        <span className="map-search-status" role="status">No places found. Try a nearby town or region.</span>
-      )}
-      {results.length > 0 && (
-        <ul className="map-search-results" id="place-search-results" role="listbox">
-          {results.map((place) => (
-            <li key={`${place.id}-${place.latitude}-${place.longitude}`} role="presentation">
-              <button
-                type="button"
-                role="option"
-                aria-selected="false"
-                className="map-search-result"
-                onKeyDown={(event) => {
-                  const item = event.currentTarget.closest("li");
-                  if (event.key === "ArrowDown") {
-                    event.preventDefault();
-                    item?.nextElementSibling?.querySelector<HTMLButtonElement>("button")?.focus();
-                  } else if (event.key === "ArrowUp") {
-                    event.preventDefault();
-                    const previous = item?.previousElementSibling;
-                    if (previous) previous.querySelector<HTMLButtonElement>("button")?.focus();
-                    else inputRef.current?.focus();
-                  } else if (event.key === "Escape") {
-                    setResults([]);
-                    inputRef.current?.focus();
-                  }
-                }}
-                onClick={() => selectPlace(place)}
-              >
-                <strong>{place.name}</strong>
-                {placeContext(place) && <small>{placeContext(place)}</small>}
-              </button>
-            </li>
-          ))}
-        </ul>
+      {(showStatus || results.length > 0) && (
+        <div className="map-search-dropdown">
+          {loading && <span className="map-search-status" role="status">Searching…</span>}
+          {error && <span className="map-search-error" role="alert">{error}</span>}
+          {!loading && !error && searchComplete && results.length === 0 && (
+            <span className="map-search-status" role="status">No places found. Try a nearby town or region.</span>
+          )}
+          {results.length > 0 && (
+            <ul className="map-search-results" id="place-search-results" role="listbox">
+              {results.map((place) => (
+                <li key={`${place.id}-${place.latitude}-${place.longitude}`} role="presentation">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected="false"
+                    className="map-search-result"
+                    onKeyDown={(event) => {
+                      const item = event.currentTarget.closest("li");
+                      if (event.key === "ArrowDown") {
+                        event.preventDefault();
+                        item?.nextElementSibling?.querySelector<HTMLButtonElement>("button")?.focus();
+                      } else if (event.key === "ArrowUp") {
+                        event.preventDefault();
+                        const previous = item?.previousElementSibling;
+                        if (previous) previous.querySelector<HTMLButtonElement>("button")?.focus();
+                        else inputRef.current?.focus();
+                      } else if (event.key === "Escape") {
+                        setResults([]);
+                        inputRef.current?.focus();
+                      }
+                    }}
+                    onClick={() => selectPlace(place)}
+                  >
+                    <strong>{place.name}</strong>
+                    {placeContext(place) && <small>{placeContext(place)}</small>}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
       {selectedPlace && (
         <div className="map-search-selected">

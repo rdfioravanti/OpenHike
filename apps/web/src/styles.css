@@ -362,12 +362,21 @@ h1 { margin-bottom: 0; font-size: var(--text-2xl); letter-spacing: -0.8px; }
 .map-canvas { position: absolute; inset: 0; }
 .map-search { position: absolute; top: 14px; left: 14px; z-index: 3; width: min(360px, calc(100% - 86px)); }
 /* Floating over the map, so the field keeps its own opaque background and a shadow to
-   lift it off the terrain; panel fields rely on .text-input's --control-bg. */
-.map-search > .text-input { box-shadow: 0 3px 12px var(--shadow-soft); }
-.map-search-status, .map-search-error { display: block; padding: 6px 9px; color: var(--text-quiet); font-size: var(--text-xs); }
-.map-search-error { color: var(--error); }
-.map-search-results { position: absolute; top: 43px; left: 0; right: 0; z-index: 2; max-height: 260px; overflow-y: auto; margin: 0; padding: 4px; list-style: none; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); box-shadow: 0 5px 18px var(--shadow-strong); }
-.map-search-result { width: 100%; display: flex; flex-direction: column; gap: 3px; padding: 9px; border: 0; border-radius: 5px; background: transparent; color: var(--text-strong); text-align: left; }
+   lift it off the terrain. --control-bg is transparent in dark mode (panel fields rely on
+   that), so this field overrides it with an explicit opaque value instead of the token. */
+.map-search > .text-input { background: var(--surface); box-shadow: 0 3px 12px var(--shadow-soft); }
+/* Status, error, and empty-state messages share the results dropdown's chrome so they stay
+   readable over terrain instead of floating as bare text. */
+.map-search-dropdown { position: absolute; top: 43px; left: 0; right: 0; z-index: 2; overflow-y: auto; margin: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); box-shadow: 0 5px 18px var(--shadow-strong); }
+/* Status messages align with the input's own text (11px of left padding) rather than the
+   result rows, which add their own inset on top of the dropdown's. */
+.map-search-dropdown .map-search-status, .map-search-dropdown .map-search-error { display: block; padding: 6px 11px; color: var(--text-quiet); font-size: var(--text-xs); }
+.map-search-dropdown .map-search-error { color: var(--error); }
+/* Reset the UA default <ul> padding (40px) — without it every result row is offset right. */
+.map-search-results { margin: 0; padding: 0; max-height: 260px; list-style: none; }
+/* The dropdown no longer adds its own inset, so the rows carry the full 11px to match the
+   input's text alignment. */
+.map-search-result { width: 100%; display: flex; flex-direction: column; gap: 3px; padding: 9px 11px; border: 0; border-radius: 5px; background: transparent; color: var(--text-strong); text-align: left; }
 .map-search-result:hover, .map-search-result:focus { background: var(--surface-hover); outline: 0; }
 .map-search-result strong { font-size: var(--text-xs); }
 .map-search-result small { color: var(--text-helper); font-size: var(--text-xs); }

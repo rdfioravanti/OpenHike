@@ -3,6 +3,9 @@ import type { HikeLogEntry, HikeLogSummary } from "@openhike/shared";
 import { api } from "../../api/client";
 import { oidcConfigured, oidcUserManager } from "../../auth/oidc";
 import { localDateString } from "../planner/planner-helpers";
+import { ConfirmDialog, type ConfirmDialogRequest } from "../planner/ConfirmDialog";
+import { FeedbackMessages } from "../feedback/FeedbackMessages";
+import { sectionFailure, type SectionMessage } from "../feedback/messages";
 import {
   formatDistance,
   parseDisplayMeasurement,
@@ -13,9 +16,12 @@ const maxGpxBytes = 5 * 1024 * 1024;
 
 interface HikeLogbookProps {
   unitSystem: UnitSystem;
+  /** Transient confirmations ("Hike saved securely.") belong to the app's topbar status
+   * line, like every other notice — the logbook only owns its failures. */
+  onNotice?: (message: string) => void;
 }
 
-export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
+export function HikeLogbook({ unitSystem, onNotice }: HikeLogbookProps) {
   const [accessToken, setAccessToken] = useState("");
   const [accountName, setAccountName] = useState("");
   const [entries, setEntries] = useState<HikeLogSummary[]>([]);
@@ -29,8 +35,12 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
   const [gpx, setGpx] = useState<string | undefined>();
   const [gpxName, setGpxName] = useState("");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const [status, setStatus] = useState("Sign in to sync your completed hikes.");
+  // One failure at a time, rendered beside the controls that raised it through the shared
+  // feedback system — the same architecture the plans and trail editor use.
+  const [failure, setFailure] = useState<SectionMessage | null>(null);
+  // Deleting a hike is permanent — the entry, its notes, and any GPX track go with it — so
+  // the Delete button asks first, matching how saved plans are removed.
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmDialogRequest | null>(null);
 
   const loadEntries = async (token: string) => {
     setEntries(await api.getLogbook(token));
@@ -53,11 +63,9 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
         setAccessToken(user.access_token);
         setAccountName(account.displayName ?? account.email ?? "Signed in");
         await loadEntries(user.access_token);
-        if (active) setStatus("Your hike logbook is synced.");
       } catch (cause) {
         if (active) {
-          setError(cause instanceof Error ? cause.message : "Could not authenticate with the identity provider.");
-          setStatus("Account unavailable");
+          setFailure(sectionFailure("logbook", cause, "Could not authenticate with the identity provider."));
         }
       }
     })();
@@ -66,11 +74,11 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
 
   const signIn = async () => {
     if (!oidcUserManager) return;
-    setError("");
+    setFailure(null);
     try {
       await oidcUserManager.signinRedirect();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not start sign-in.");
+      setFailure(sectionFailure("logbook", cause, "Could not start sign-in."));
     }
   };
 
@@ -81,23 +89,23 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
     setAccountName("");
     setEntries([]);
     setSelectedEntry(null);
-    setStatus("Signed out.");
+    onNotice?.("Signed out.");
   };
 
   const handleGpxFile = async (file?: File) => {
-    setError("");
+    setFailure(null);
     setGpx(undefined);
     setGpxName("");
     if (!file) return;
     if (file.size > maxGpxBytes) {
-      setError("GPX files must be 5 MB or smaller.");
+      setFailure({ section: "logbook", message: "GPX files must be 5 MB or smaller." });
       return;
     }
     try {
       setGpx(await file.text());
       setGpxName(file.name);
-    } catch {
-      setError("Could not read the selected GPX file.");
+    } catch (cause) {
+      setFailure(sectionFailure("logbook", cause, "Could not read the selected GPX file."));
     }
   };
 
@@ -111,11 +119,11 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
     const ascentMeters = parseDisplayMeasurement(ascent, elevationMetersPerUnit);
     const descentMeters = parseDisplayMeasurement(descent, elevationMetersPerUnit);
     if ([distanceMeters, ascentMeters, descentMeters].some(Number.isNaN)) {
-      setError("Distance and elevation values must be valid non-negative numbers.");
+      setFailure({ section: "logbook", message: "Distance and elevation values must be valid non-negative numbers." });
       return;
     }
     setSaving(true);
-    setError("");
+    setFailure(null);
     try {
       await api.createLogbookEntry({
         name,
@@ -134,9 +142,9 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
       setGpx(undefined);
       setGpxName("");
       await loadEntries(accessToken);
-      setStatus("Hike saved securely.");
+      onNotice?.("Hike saved securely.");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save this hike.");
+      setFailure(sectionFailure("logbook", cause, "Could not save this hike."));
     } finally {
       setSaving(false);
     }
@@ -144,17 +152,17 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
 
   const openEntry = async (entry: HikeLogSummary) => {
     if (!accessToken) return;
-    setError("");
+    setFailure(null);
     try {
       setSelectedEntry(await api.getLogbookEntry(entry.id, accessToken));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not load this hike.");
+      setFailure(sectionFailure("logbook", cause, "Could not load this hike."));
     }
   };
 
   const downloadGpx = async (entry: HikeLogSummary) => {
     if (!accessToken) return;
-    setError("");
+    setFailure(null);
     try {
       const blob = await api.downloadGpx(entry.id, accessToken);
       const url = URL.createObjectURL(blob);
@@ -164,20 +172,30 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
       link.click();
       URL.revokeObjectURL(url);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not export this GPX track.");
+      setFailure(sectionFailure("logbook", cause, "Could not export this GPX track."));
     }
+  };
+
+  const requestDeleteEntry = (entry: HikeLogSummary) => {
+    setConfirmRequest({
+      title: "Delete this hike?",
+      message: `"${entry.name}" (${entry.hikedOn}) and its GPX track will be permanently deleted. This cannot be undone.`,
+      confirmLabel: "Delete hike",
+      destructive: true,
+      onConfirm: () => void deleteEntry(entry)
+    });
   };
 
   const deleteEntry = async (entry: HikeLogSummary) => {
     if (!accessToken) return;
-    setError("");
+    setFailure(null);
     try {
       await api.deleteLogbookEntry(entry.id, accessToken);
       setEntries((current) => current.filter((item) => item.id !== entry.id));
       if (selectedEntry?.id === entry.id) setSelectedEntry(null);
-      setStatus("Hike deleted.");
+      onNotice?.("Hike deleted.");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not delete this hike.");
+      setFailure(sectionFailure("logbook", cause, "Could not delete this hike."));
     }
   };
 
@@ -187,14 +205,14 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
         <h2 id="logbook-heading">Hiking logbook</h2>
         {accessToken && <span className="count-pill">{entries.length}</span>}
       </div>
-      <p className="route-attribution">
+      <p className="muted-copy">
         Private notes and GPX locations are encrypted before they are stored.
       </p>
       {!oidcConfigured ? (
         <p className="muted-copy">Configure the OIDC issuer and client ID to enable account sign-in.</p>
       ) : !accessToken ? (
         <>
-          <p className="muted-copy">{status}</p>
+          <p className="muted-copy">Sign in to sync your completed hikes.</p>
           <button className="secondary-button" onClick={() => void signIn()}>Sign in</button>
         </>
       ) : (
@@ -241,7 +259,7 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
                   </button>
                   <div className="logbook-actions">
                     <button className="text-button" onClick={() => void downloadGpx(entry)}>Export GPX</button>
-                    <button className="text-button" onClick={() => void deleteEntry(entry)}>Delete</button>
+                    <button className="text-button text-button--danger" onClick={() => requestDeleteEntry(entry)}>Delete</button>
                   </div>
                 </li>
               ))}
@@ -255,7 +273,8 @@ export function HikeLogbook({ unitSystem }: HikeLogbookProps) {
           )}
         </>
       )}
-      {error && <p className="error-message" role="alert">{error}</p>}
+      <FeedbackMessages message={failure} />
+      <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />
     </section>
   );
 }

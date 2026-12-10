@@ -552,6 +552,67 @@ test("health, trail discovery, geocoding, and trail authoring", async () => {
 
 });
 
+// Regression: LIKE is case-sensitive in Postgres, so lowercasing only the column
+// (lower(name)) while passing the user's term through unchanged makes every query
+// containing an uppercase letter match nothing. The pattern must be lowercased too.
+test("trail search matches names regardless of query casing", async () => {
+  const idsFor = async (query) => {
+    const response = await request(`/api/trails?bbox=-72,41,-70,43&query=${encodeURIComponent(query)}`);
+    assert.equal(response.status, 200);
+    return (await response.json()).features.map((feature) => feature.id);
+  };
+
+  // The fixture is named "Integration Test Trail"; each spelling must find it.
+  for (const query of ["Integration", "integration", "INTEGRATION", "iNtEgRaTiOn"]) {
+    assert.deepEqual(await idsFor(query), [trailId], `query=${query} should match`);
+  }
+
+  // A term that only appears in the middle, with mixed casing.
+  assert.deepEqual(await idsFor("Test Trail"), [trailId]);
+
+  // Casing must not change results when combined with the other filters.
+  const upper = await request(
+    "/api/trails?bbox=-72,41,-70,43&query=INTEGRATION&difficulty=easy&access=unknown"
+  );
+  assert.deepEqual((await upper.json()).features.map((feature) => feature.id), [trailId]);
+
+  // A query matching nothing still returns an empty collection rather than erroring.
+  assert.deepEqual(await idsFor("NoSuchTrailExists"), []);
+});
+
+// Regression: user-supplied LIKE wildcards must stay literal. Lowercasing the pattern
+// happens before escaping, so this also guards against that ordering being swapped in a
+// way that lets "%" or "_" act as a wildcard.
+test("trail search treats LIKE wildcards in the query as literal text", async () => {
+  const wildcardTrailId = randomUUID();
+  await db.query(
+    `INSERT INTO trails (id, name, description, difficulty, source, source_url, source_license, geom)
+     VALUES ($1, 'Percent Sign Trail', 'Wildcard fixture', 'easy', 'integration-test',
+             NULL, 'CC0-1.0',
+             ST_Multi(ST_GeomFromText('LINESTRING(-71 42, -71.01 42.01)', 4326)))`,
+    [wildcardTrailId]
+  );
+
+  const idsFor = async (query) => {
+    const response = await request(`/api/trails?bbox=-72,41,-70,43&query=${encodeURIComponent(query)}`);
+    assert.equal(response.status, 200);
+    return (await response.json()).features.map((feature) => feature.id);
+  };
+
+  try {
+    // "Percent" is a substring of the name; "%" on its own must not match everything.
+    assert.deepEqual(await idsFor("Percent"), [wildcardTrailId]);
+    assert.deepEqual(await idsFor("%"), [], "a bare % should be literal, not a wildcard");
+    assert.deepEqual(
+      await idsFor("Sign Trail"),
+      [wildcardTrailId],
+      "a multi-word query should still match"
+    );
+  } finally {
+    await db.query("DELETE FROM trails WHERE id = $1", [wildcardTrailId]);
+  }
+});
+
 test("Valhalla creates routes and enforces loop constraints", async () => {
   const routeResponse = await request("/api/routes/preview", {
     method: "POST",
@@ -1415,6 +1476,59 @@ test("plan access tokens can be rotated and revoked", async () => {
   await db.query("DELETE FROM plan_owner_tokens WHERE owner_token_hash = ANY($1::text[])", [
     [rotationTokenHash, firstTokenHash]
   ]);
+});
+
+// Regression: ownerTokenStatus() reports a brand-new token (no plans, no rotation
+// record) as "current", which is correct for requireActiveOwnerToken — a first-time
+// user must be able to create plans. Migration has to distinguish that case itself by
+// checking plan ownership; otherwise a token with nothing to migrate gets a 200.
+test("token migration requires the token to actually own a plan", async () => {
+  const migrateWith = (token) => request("/api/plans/migrate-token", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ newToken: `${randomUUID()}${randomUUID()}` })
+  });
+
+  // A brand-new token is still a valid identity for reading and creating plans...
+  const freshToken = `${randomUUID()}${randomUUID()}`;
+  const freshHash = createHash("sha256").update(freshToken).digest("hex");
+  await db.query("DELETE FROM plans WHERE owner_token_hash = $1", [freshHash]);
+
+  const listFresh = await request("/api/plans", { token: freshToken });
+  assert.equal(listFresh.status, 200, "a brand-new token may still list its (empty) plans");
+
+  // ...but it cannot migrate, because there is nothing recorded to take over.
+  const migrateFresh = await migrateWith(freshToken);
+  assert.equal(migrateFresh.status, 401);
+  assert.match((await migrateFresh.json()).error, /no migration record/i);
+
+  // Once that same token owns a plan, migration succeeds — proving the guard keys off
+  // plan ownership rather than rejecting every brand-new hash outright.
+  const loopRoute = await createLoopRouteFixture();
+  const createdPlan = await request("/api/plans", {
+    method: "POST",
+    token: freshToken,
+    body: JSON.stringify({
+      name: "Migration ownership fixture",
+      isPublic: false,
+      trailIds: [],
+      route: loopRoute,
+      waypoints: []
+    })
+  });
+  assert.equal(createdPlan.status, 201);
+
+  const migrateOwned = await migrateWith(freshToken);
+  assert.equal(migrateOwned.status, 200);
+  assert.equal((await migrateOwned.json()).migratedPlans, 1);
+
+  // The plan moved off this hash and onto the new one.
+  const stillOwned = await db.query(
+    "SELECT count(*)::int AS n FROM plans WHERE owner_token_hash = $1", [freshHash]);
+  assert.equal(stillOwned.rows[0].n, 0, "the migrated-away token owns no plans");
+
+  const listAfterMigration = await request("/api/plans", { token: freshToken });
+  assert.equal(listAfterMigration.status, 401, "the migrated-away token can no longer read plans");
 });
 
 test("legacy private plan migration requires encryption and preserves data", async () => {

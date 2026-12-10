@@ -10,6 +10,7 @@ import {
   type WaypointInput
 } from "@openhike/shared";
 import { PlaceSearch } from "./PlaceSearch";
+import { getInitialBasemap, saveBasemap, type Basemap } from "./basemap";
 import { formatDistance, type UnitSystem } from "../settings/units";
 
 const lightMapStyle = import.meta.env.VITE_MAP_STYLE_URL ??
@@ -18,6 +19,10 @@ const darkMapStyle = import.meta.env.VITE_MAP_STYLE_DARK_URL ??
   (import.meta.env.VITE_MAP_STYLE_URL
     ? lightMapStyle
     : "https://tiles.openfreemap.org/styles/dark");
+// A burst of moveend events (a fling, or a window resize refitting the canvas) must not
+// fire one /api/trails request each — the endpoint is rate-limited. Each event restarts
+// this timer, so only the settled view searches once.
+const TRAIL_MOVE_DEBOUNCE_MS = 300;
 const topographicStyleUrl = import.meta.env.VITE_MAP_STYLE_TOPO_URL?.trim();
 const topographicMapStyle = topographicStyleUrl || {
   version: 8,
@@ -42,8 +47,6 @@ if (
 ) {
   throw new Error("Production map style URLs must use HTTPS.");
 }
-
-type Basemap = "standard" | "topographic";
 
 function getMapStyle(basemap: Basemap, isDark: boolean) {
   if (basemap === "topographic") return topographicMapStyle;
@@ -214,9 +217,15 @@ interface TrailMapProps {
   onAddWaypoint: (coordinate: Coordinate) => void;
   onAddPlaceWaypoint: (place: PlaceSearchResult) => void;
   onAddTrailPoint: (coordinate: Coordinate) => void;
+  onUndoTrailPoint: () => void;
   onMoveWaypoint: (id: string, coordinate: Coordinate) => void;
   onToggleTrail: (trail: TrailSelection) => void;
-  loadTrails: (bounds: [number, number, number, number]) => Promise<TrailFeatureCollection>;
+  loadTrails: (
+    bounds: [number, number, number, number],
+    signal?: AbortSignal
+  ) => Promise<TrailFeatureCollection>;
+  /** Reports how the last trail search went so the planner can explain an empty map. */
+  onTrailSearchStatus: (status: { loading: boolean; matchCount: number | null }) => void;
   onMapError: (message: string) => void;
   onMapCaptureReady: (capture: (() => Promise<string | null>) | null) => void;
 }
@@ -233,14 +242,16 @@ export function TrailMap({
   onAddWaypoint,
   onAddPlaceWaypoint,
   onAddTrailPoint,
+  onUndoTrailPoint,
   onMoveWaypoint,
   onToggleTrail,
   loadTrails,
+  onTrailSearchStatus,
   onMapError,
   onMapCaptureReady
 }: TrailMapProps) {
-  const [basemap, setBasemap] = useState<Basemap>("standard");
-  const basemapRef = useRef<Basemap>("standard");
+  const [basemap, setBasemap] = useState<Basemap>(() => getInitialBasemap());
+  const basemapRef = useRef<Basemap>(getInitialBasemap());
   const activeMapStyleRef = useRef<ReturnType<typeof getMapStyle> | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -255,9 +266,11 @@ export function TrailMap({
   const callbacksRef = useRef({
     onAddWaypoint,
     onAddTrailPoint,
+    onUndoTrailPoint,
     onMoveWaypoint,
     onToggleTrail,
     loadTrails,
+    onTrailSearchStatus,
     onMapError,
     onMapCaptureReady
   });
@@ -267,18 +280,22 @@ export function TrailMap({
     callbacksRef.current = {
       onAddWaypoint,
       onAddTrailPoint,
+      onUndoTrailPoint,
       onMoveWaypoint,
       onToggleTrail,
       loadTrails,
+      onTrailSearchStatus,
       onMapError,
       onMapCaptureReady
     };
   }, [
     onAddWaypoint,
     onAddTrailPoint,
+    onUndoTrailPoint,
     onMoveWaypoint,
     onToggleTrail,
     loadTrails,
+    onTrailSearchStatus,
     onMapError,
     onMapCaptureReady
   ]);
@@ -353,6 +370,9 @@ export function TrailMap({
     if (!containerRef.current || mapRef.current) return;
     let disposed = false;
     let trailRequestVersion = 0;
+    // Aborts the in-flight /api/trails request when a newer search starts or the map
+    // unmounts, so superseded queries stop consuming bandwidth and rate-limit budget.
+    let trailAbortController: AbortController | null = null;
     const colorScheme = window.matchMedia("(prefers-color-scheme: dark)");
     const initialMapStyle = getMapStyle(basemapRef.current, colorScheme.matches);
     activeMapStyleRef.current = initialMapStyle;
@@ -361,8 +381,10 @@ export function TrailMap({
       style: initialMapStyle,
       center: [0, 15],
       zoom: 2.2,
-      minZoom: 1,
-      canvasContextAttributes: { preserveDrawingBuffer: true }
+      minZoom: 1
+      // No preserveDrawingBuffer: keeping a readable copy of the WebGL buffer every frame
+      // costs GPU memory and bandwidth on each paint. The print capture below forces one
+      // fresh render right before reading the canvas instead.
     });
     map.addControl(new maplibregl.NavigationControl(), "top-right");
     mapRef.current = map;
@@ -396,6 +418,9 @@ export function TrailMap({
             window.clearTimeout(timeout);
             currentMap.off("idle", captureWhenIdle);
             try {
+              // Without preserveDrawingBuffer the canvas is only readable within the same
+              // frame as a render, so force one fresh frame and read it immediately.
+              currentMap.triggerRepaint();
               const mapCanvas = currentMap.getCanvas();
               const printCanvas = document.createElement("canvas");
               printCanvas.width = mapCanvas.width;
@@ -471,23 +496,34 @@ export function TrailMap({
       const longitudeSpan = bounds.getEast() - bounds.getWest();
       const west = longitudeSpan >= 360 ? -180 : normalizeLongitude(bounds.getWest());
       const east = longitudeSpan >= 360 ? 180 : normalizeLongitude(bounds.getEast());
+      trailAbortController?.abort();
+      const controller = new AbortController();
+      trailAbortController = controller;
       const requestVersion = ++trailRequestVersion;
+      // Only the newest request may speak: a search superseded by a pan or a filter change
+      // must not leave its own "loading" or count behind on screen.
+      const isCurrent = () => !disposed && requestVersion === trailRequestVersion;
+      callbacksRef.current.onTrailSearchStatus({ loading: true, matchCount: null });
       try {
         const collection = await callbacksRef.current.loadTrails([
           west,
           bounds.getSouth(),
           east,
           bounds.getNorth()
-        ]);
-        if (disposed || requestVersion !== trailRequestVersion || !map.isStyleLoaded()) return;
+        ], controller.signal);
+        if (!isCurrent()) return;
+        callbacksRef.current.onTrailSearchStatus({ loading: false, matchCount: collection.features.length });
+        if (!map.isStyleLoaded()) return;
         const source = map.getSource("trails") as GeoJSONSource | undefined;
         source?.setData(collection);
         for (const trailId of selectedTrailIdsRef.current) {
           map.setFeatureState({ source: "trails", id: trailId }, { selected: true });
         }
       } catch (error) {
-        if (disposed || requestVersion !== trailRequestVersion) return;
+        // A superseded or unmounted request rejects with AbortError — expected, not a failure.
+        if (controller.signal.aborted || !isCurrent()) return;
         console.error("Could not refresh map trails.", error);
+        callbacksRef.current.onTrailSearchStatus({ loading: false, matchCount: null });
         callbacksRef.current.onMapError(
           error instanceof Error ? error.message : "Could not load trails."
         );
@@ -539,6 +575,19 @@ export function TrailMap({
           ],
           "line-width": ["interpolate", ["linear"], ["zoom"], 5, 1.5, 14, 4],
           "line-opacity": 0.9
+        }
+      });
+      // An invisible fat twin of the trail line: hover and click hit-testing use this so
+      // thin lines at low zoom are still easy to select, while the visible layer keeps its
+      // delicate width.
+      map.addLayer({
+        id: "trails-hit-area",
+        type: "line",
+        source: "trails",
+        paint: {
+          "line-color": "#000000",
+          "line-opacity": 0,
+          "line-width": ["interpolate", ["linear"], ["zoom"], 5, 12, 14, 18]
         }
       });
       map.addLayer({
@@ -604,7 +653,15 @@ export function TrailMap({
       void refreshTrails();
     };
     map.on("style.load", initializeOverlayLayers);
-    map.on("moveend", () => void refreshTrails());
+    // Panning and zooming re-search the visible area, but a burst of moveend events (a
+    // fling, or a window resize refitting the canvas) must not fire one request each — the
+    // endpoint is rate-limited. Each event restarts the timer, so only the settled view
+    // searches once; the initial style.load search above stays immediate.
+    let moveEndTimer = 0;
+    map.on("moveend", () => {
+      window.clearTimeout(moveEndTimer);
+      moveEndTimer = window.setTimeout(() => void refreshTrails(), TRAIL_MOVE_DEBOUNCE_MS);
+    });
     refreshTrailsRef.current = () => { void refreshTrails(); };
     map.on("click", (event) => {
       const coordinate = {
@@ -615,7 +672,8 @@ export function TrailMap({
         callbacksRef.current.onAddTrailPoint(coordinate);
         return;
       }
-      const trail = map.queryRenderedFeatures(event.point, { layers: ["trails-line"] })[0];
+      // The hit-area layer is the pick target so thin lines at low zoom are still clickable.
+      const trail = map.queryRenderedFeatures(event.point, { layers: ["trails-hit-area"] })[0];
       if (trail) {
         const id = String(trail.properties?.id ?? trail.id ?? "");
         const name = String(trail.properties?.name ?? "Unnamed trail");
@@ -642,6 +700,23 @@ export function TrailMap({
       }
       callbacksRef.current.onAddWaypoint(coordinate);
     });
+    // Right-click while drawing removes the last point — the standard map-drawing undo
+    // gesture. The browser context menu is suppressed so the gesture reads as one action.
+    map.on("contextmenu", (event) => {
+      if (!drawingTrailRef.current) return;
+      event.preventDefault();
+      callbacksRef.current.onUndoTrailPoint();
+    });
+    // Hover feedback: a pointer cursor over a trail tells the user it is clickable before
+    // they click. The hit-area layer (an invisible fat twin of the visible line) is the
+    // pick target so thin lines at low zoom are still easy to hover; while drawing, the
+    // crosshair stays authoritative.
+    map.on("mousemove", "trails-hit-area", () => {
+      map.getCanvas().style.cursor = drawingTrailRef.current ? "crosshair" : "pointer";
+    });
+    map.on("mouseout", "trails-hit-area", () => {
+      map.getCanvas().style.cursor = "";
+    });
     const updateMapStyle = (event: MediaQueryListEvent) => {
       const nextStyle = getMapStyle(basemapRef.current, event.matches);
       if (nextStyle !== activeMapStyleRef.current) {
@@ -651,8 +726,27 @@ export function TrailMap({
     };
     colorScheme.addEventListener("change", updateMapStyle);
 
+    // The map canvas is absolutely positioned inside its container, so it does not grow or
+    // shrink with the element on its own. Watching the container and calling resize() keeps
+    // the canvas fitted when the planner panel is collapsed or drag-resized — without this
+    // the map would keep rendering at its old size inside a changed box. The refit is
+    // deferred to the next animation frame so a burst of container changes (a window being
+    // dragged, a panel being dragged) resizes once per frame instead of once per change;
+    // resizing synchronously on every observation makes the canvas flash through stale
+    // frames while the drag is still moving.
+    let resizeFrame = 0;
+    const resizeObserver = new ResizeObserver(() => {
+      window.cancelAnimationFrame(resizeFrame);
+      resizeFrame = window.requestAnimationFrame(() => map.resize());
+    });
+    if (containerRef.current) resizeObserver.observe(containerRef.current);
+
     return () => {
       disposed = true;
+      trailAbortController?.abort();
+      window.clearTimeout(moveEndTimer);
+      window.cancelAnimationFrame(resizeFrame);
+      resizeObserver.disconnect();
       colorScheme.removeEventListener("change", updateMapStyle);
       refreshTrailsRef.current = null;
       callbacksRef.current.onMapCaptureReady(null);
@@ -721,6 +815,8 @@ export function TrailMap({
     const nextBasemap: Basemap = value === "topographic" ? "topographic" : "standard";
     basemapRef.current = nextBasemap;
     setBasemap(nextBasemap);
+    saveBasemap(nextBasemap);
+
     const map = mapRef.current;
     if (map) {
       const nextStyle = getMapStyle(

@@ -1,4 +1,5 @@
 import type { RouteRoadPreference } from "@openhike/shared";
+import { readStored, writeStored } from "../../storage";
 
 const storageKey = "openhike.road-preference";
 
@@ -7,10 +8,10 @@ export function isRouteRoadPreference(value: string): value is RouteRoadPreferen
 }
 
 export function getInitialRoadPreference(): RouteRoadPreference {
-  const saved = window.localStorage.getItem(storageKey);
+  const saved = readStored(storageKey);
   return saved && isRouteRoadPreference(saved) ? saved : "paths";
 }
 
 export function saveRoadPreference(preference: RouteRoadPreference): void {
-  window.localStorage.setItem(storageKey, preference);
+  writeStored(storageKey, preference);
 }

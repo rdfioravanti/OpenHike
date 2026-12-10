@@ -2,6 +2,7 @@ import type { ReactElement } from "react";
 import type { RoutePreview, WaypointInput } from "@openhike/shared";
 import { ElevationChart } from "../route/ElevationChart";
 import {
+  formatCoordinate,
   formatDistance,
   formatElevation,
   formatShortDistance,
@@ -105,11 +106,11 @@ export function RouteOutputPanel({
               onActiveDistanceChange={onElevationDistanceChange}
             />
             {route.trailCoveragePercent !== null && (
-              <p className="route-attribution">
+              <p className="muted-copy">
                 {route.trailCoveragePercent}% of sampled route points are within {formatShortDistance(30, unitSystem)} of your selected trails.
               </p>
             )}
-            <p className="route-attribution">
+            <p className="muted-copy">
               Route network: {route.provider}. Effort uses distance (55%) and ascent (45%); it does not account for terrain or trail technical difficulty and is not an official difficulty grade.
               {route.elevationProfile.length === 0 && " Elevation data is not available for this map dataset."}
             </p>
@@ -138,7 +139,7 @@ export function RouteOutputPanel({
               {waypoints.map((waypoint, index) => (
                 <li key={waypoint.id}>
                   <strong>{waypoint.label || `Waypoint ${index + 1}`}</strong>
-                  <span>{waypoint.latitude.toFixed(5)}, {waypoint.longitude.toFixed(5)}</span>
+                  <span>{formatCoordinate(waypoint.latitude, waypoint.longitude)}</span>
                 </li>
               ))}
             </ol>

@@ -1,6 +1,7 @@
 import type { ReactElement } from "react";
 import type { RoutePreview, WaypointInput } from "@openhike/shared";
 import {
+  formatCoordinate,
   formatDistance,
   formatElevation,
   formatTemperature,
@@ -59,7 +60,7 @@ export function PrintRouteSheet({
             {waypoints.map((waypoint, index) => (
               <li key={waypoint.id}>
                 <strong>{waypoint.label || `Waypoint ${index + 1}`}</strong>
-                <span>{waypoint.latitude.toFixed(5)}, {waypoint.longitude.toFixed(5)}</span>
+                <span>{formatCoordinate(waypoint.latitude, waypoint.longitude)}</span>
               </li>
             ))}
           </ol>

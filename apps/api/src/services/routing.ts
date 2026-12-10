@@ -253,23 +253,37 @@ async function postToValhalla(path: string, body: unknown): Promise<unknown> {
   }
 }
 
-export async function getRoutingReadiness(): Promise<{
+export interface RoutingReadiness {
   provider: string;
   ready: boolean;
   status: "ready" | "not_configured" | "starting";
-}> {
+}
+
+// The client polls /api/status every 15 seconds per open tab, and each call used to make a
+// live outbound request to Valhalla. A short-lived cache collapses that load — at the poll
+// interval it removes ~98% of the outbound calls — while keeping status changes visible
+// within one cache window. Same pattern as the weather service cache.
+const readinessCacheLifetimeMs = 30_000;
+let readinessCache: { expiresAt: number; readiness: RoutingReadiness } | null = null;
+
+export async function getRoutingReadiness(): Promise<RoutingReadiness> {
   if (!env.VALHALLA_TILE_URL) {
     return { provider: "valhalla", ready: false, status: "not_configured" };
   }
+  const now = Date.now();
+  if (readinessCache && readinessCache.expiresAt > now) return readinessCache.readiness;
+
+  let readiness: RoutingReadiness = { provider: "valhalla", ready: false, status: "starting" };
   try {
     const response = await fetch(new URL("/status", env.VALHALLA_API_BASE_URL), {
       signal: AbortSignal.timeout(2_000)
     });
-    if (response.ok) return { provider: "valhalla", ready: true, status: "ready" };
+    if (response.ok) readiness = { provider: "valhalla", ready: true, status: "ready" };
   } catch {
-    return { provider: "valhalla", ready: false, status: "starting" };
+    // Valhalla unreachable — report "starting" rather than failing the whole status endpoint.
   }
-  return { provider: "valhalla", ready: false, status: "starting" };
+  readinessCache = { expiresAt: now + readinessCacheLifetimeMs, readiness };
+  return readiness;
 }
 
 async function previewValhallaRoute(input: RoutePreviewInput): Promise<RoutePreview> {

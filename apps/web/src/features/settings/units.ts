@@ -1,9 +1,11 @@
+import { readStored, writeStored } from "../../storage";
+
 export type UnitSystem = "metric" | "imperial";
 
 const storageKey = "openhike.unit-system";
 
 export function getInitialUnitSystem(): UnitSystem {
-  const saved = window.localStorage.getItem(storageKey);
+  const saved = readStored(storageKey);
   if (saved === "metric" || saved === "imperial") return saved;
   return navigator.language.toLowerCase().split("-").at(-1) === "us"
     ? "imperial"
@@ -11,7 +13,7 @@ export function getInitialUnitSystem(): UnitSystem {
 }
 
 export function saveUnitSystem(system: UnitSystem): void {
-  window.localStorage.setItem(storageKey, system);
+  writeStored(storageKey, system);
 }
 
 export function formatDistance(meters: number, system: UnitSystem): string {
@@ -44,6 +46,14 @@ export function formatPrecipitation(millimeters: number | null, system: UnitSyst
   if (millimeters === null) return "—";
   const value = system === "imperial" ? millimeters / 25.4 : millimeters;
   return `${value.toFixed(1)} ${system === "imperial" ? "in" : "mm"}`;
+}
+
+// Waypoint coordinates are displayed at five decimal places (~1 metre at this latitude),
+// enough to place a point on a map without rendering unreadable precision. Every surface
+// that shows waypoint coordinates — the planner list, the route output, and the print sheet
+// — must use this one formatter so the same point never reads differently in two places.
+export function formatCoordinate(latitude: number, longitude: number): string {
+  return `${latitude.toFixed(5)}, ${longitude.toFixed(5)}`;
 }
 
 export function parseDisplayMeasurement(value: string, metersPerUnit: number): number | null {

@@ -72,8 +72,8 @@ export function TrailEditorSection({
         </button>
       ) : (
         <div className="trail-editor-form">
-          <p className="muted-copy">Click the map to add visible trail points. These points will not become route waypoints.</p>
-          <p className="route-attribution">Only publish trail geometry and metadata you have permission to share.</p>
+          <p className="muted-copy">Click the map to add visible trail points; right-click removes the last one. These points will not become route waypoints.</p>
+          <p className="muted-copy">Only publish trail geometry and metadata you have permission to share.</p>
           <label className="field-label" htmlFor="trail-name">Trail name</label>
           <input id="trail-name" className="text-input" value={trailName} maxLength={160} onChange={(event) => onNameChange(event.target.value)} />
           <label className="field-label" htmlFor="trail-description">Description</label>

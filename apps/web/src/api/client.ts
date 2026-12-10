@@ -16,6 +16,7 @@ import type {
   Coordinate,
   TrailSearchFilters
 } from "@openhike/shared";
+import { readStored, writeStored, removeStored } from "../storage";
 
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:3001";
 const ownerTokenKey = "openhike.owner-token";
@@ -32,10 +33,12 @@ if (
 }
 
 function getOwnerToken(): string {
-  let token = localStorage.getItem(ownerTokenKey);
+  let token = readStored(ownerTokenKey);
   if (!token) {
     token = crypto.randomUUID() + crypto.randomUUID();
-    localStorage.setItem(ownerTokenKey, token);
+    // When storage is unavailable the token still works for this session; it just will
+    // not survive a reload, which is better than failing every request.
+    writeStored(ownerTokenKey, token);
   }
   return token;
 }
@@ -50,11 +53,11 @@ async function rotateOwnerToken(): Promise<string> {
       method: "POST",
       body: JSON.stringify({ newToken })
     }, oldToken);
-    localStorage.setItem(ownerTokenKey, newToken);
+    writeStored(ownerTokenKey, newToken);
     return newToken;
   } catch (error) {
     if (error instanceof Error && /revoked/i.test(error.message)) {
-      localStorage.removeItem(ownerTokenKey);
+      removeStored(ownerTokenKey);
     }
     throw error;
   }
@@ -68,7 +71,7 @@ async function revokeOwnerToken(): Promise<void> {
       method: "POST"
     }, token);
   } finally {
-    localStorage.removeItem(ownerTokenKey);
+    removeStored(ownerTokenKey);
   }
 }
 
@@ -95,7 +98,11 @@ async function request<T>(
 }
 
 export const api = {
-  getTrails(bounds?: [number, number, number, number], filters: TrailSearchFilters = {}) {
+  getTrails(
+    bounds?: [number, number, number, number],
+    filters: TrailSearchFilters = {},
+    signal?: AbortSignal
+  ) {
     const query = new URLSearchParams();
     if (bounds) query.set("bbox", bounds.join(","));
     if (filters.query) query.set("query", filters.query);
@@ -105,7 +112,10 @@ export const api = {
       query.set("maxDistanceMeters", String(filters.maxDistanceMeters));
     }
     const queryString = query.toString();
-    return request<TrailFeatureCollection>(`/api/trails${queryString ? `?${queryString}` : ""}`);
+    return request<TrailFeatureCollection>(
+      `/api/trails${queryString ? `?${queryString}` : ""}`,
+      { signal }
+    );
   },
   searchPlaces(query: string, signal?: AbortSignal) {
     const params = new URLSearchParams({ q: query });

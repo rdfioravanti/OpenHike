@@ -88,7 +88,7 @@ export function PlaceSearch({ canAddWaypoint, onGoToPlace, onAddWaypoint }: Plac
         }}
       />
       {loading && <span className="map-search-status" role="status">Searching…</span>}
-      {error && <span className="map-search-error" role="status">{error}</span>}
+      {error && <span className="map-search-error" role="alert">{error}</span>}
       {!loading && !error && searchComplete && results.length === 0 && (
         <span className="map-search-status" role="status">No places found. Try a nearby town or region.</span>
       )}

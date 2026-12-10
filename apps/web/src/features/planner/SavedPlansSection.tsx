@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import type { PlanPage } from "@openhike/shared";
 
 interface SavedPlansSectionProps {
@@ -6,8 +6,8 @@ interface SavedPlansSectionProps {
   onOpenPlan: (id: string) => void;
   onDeletePlan: (id: string) => void;
   onLoadMore: () => void;
-  onRotateToken: () => void;
-  onRevokeToken: () => void;
+  /** Rendered inside the section so a failure appears with the controls that raised it. */
+  feedback?: ReactNode;
 }
 
 export function SavedPlansSection({
@@ -15,8 +15,7 @@ export function SavedPlansSection({
   onOpenPlan,
   onDeletePlan,
   onLoadMore,
-  onRotateToken,
-  onRevokeToken
+  feedback
 }: SavedPlansSectionProps): ReactElement {
   const plans = planPage.plans;
   return (
@@ -41,7 +40,7 @@ export function SavedPlansSection({
                 aria-label={`Delete ${plan.name}`}
                 onClick={() => onDeletePlan(plan.id)}
               >
-                ✕
+                ×
               </button>
             </li>
           ))}
@@ -52,14 +51,7 @@ export function SavedPlansSection({
           Load more plans
         </button>
       )}
-      <div className="saved-token-actions">
-        <button className="secondary-button" onClick={onRotateToken}>
-          Rotate access token
-        </button>
-        <button className="danger-button" onClick={onRevokeToken}>
-          Revoke token and delete plans
-        </button>
-      </div>
+      {feedback}
     </section>
   );
 }

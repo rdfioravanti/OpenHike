@@ -43,7 +43,7 @@ export function WeatherSection({
       <input id="weather-date" className="text-input" type="date" required min={localDateString(new Date())} max={localDateString(new Date(Date.now() + 6 * 24 * 60 * 60 * 1000))} value={weatherDate} onChange={(event) => onDateChange(event.target.value)} />
       <label className="field-label" htmlFor="weather-time">Planned start time</label>
       <input id="weather-time" className="text-input" type="time" required value={weatherTime} onChange={(event) => onTimeChange(event.target.value)} />
-      <p className="route-attribution">Forecast lookup sends the selected location to the configured weather provider.</p>
+      <p className="muted-copy">Forecast lookup sends the selected location to the configured weather provider.</p>
       {weatherReports.length > 0 ? (
         <div className="weather-cards">
           {weatherReports.map(({ label, report }) => (
@@ -57,7 +57,7 @@ export function WeatherSection({
           ))}
         </div>
       ) : weatherError ? (
-        <p className="weather-error" role="status">{weatherError}</p>
+        <p className="error-inline" role="alert">{weatherError}</p>
       ) : (
         <p className="muted-copy">{plannedPointCount > 0 ? "Loading forecast…" : "Add a waypoint to see local weather."}</p>
       )}

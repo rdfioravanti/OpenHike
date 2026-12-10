@@ -1,4 +1,5 @@
 import Fastify, { type FastifyReply } from "fastify";
+import compress from "@fastify/compress";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -69,6 +70,17 @@ async function ownerTokenStatus(ownerHash: string): Promise<OwnerTokenStatus> {
   return "current";
 }
 
+// True when this token hash owns at least one stored plan. Migration needs this to
+// tell a brand-new token apart from one that actually has plans to move; both report
+// as "current" from ownerTokenStatus().
+async function ownerHasPlans(ownerHash: string): Promise<boolean> {
+  const result = await pool.query(
+    `SELECT EXISTS (SELECT 1 FROM plans WHERE owner_token_hash = $1) AS owned`,
+    [ownerHash]
+  );
+  return result.rows[0]?.owned === true;
+}
+
 // Resolves the bearer token's hash, or replies 401 and returns null when the
 // header is missing or malformed. Shared by every owner-token guard so the
 // "no valid token" rejection exists in exactly one place.
@@ -101,10 +113,12 @@ async function requireMigratableOwnerToken(
     reply.code(401).send({ error: "This plan access token has been revoked." });
     return null;
   }
-  // A rotated-out or brand-new token owns no plans and cannot migrate: the former
-  // because its plans belong to the token that took them over, the latter because
-  // there is nothing recorded to take over.
-  if (status !== "current") {
+  // A rotated-out token owns no plans and cannot migrate: its plans belong to the
+  // token that took them over. ownerTokenStatus() reports a brand-new token as
+  // "current" (correct for requireActiveOwnerToken, which must let a first-time user
+  // create plans), so migration additionally requires that this hash actually owns a
+  // plan; otherwise there is nothing recorded to take over.
+  if (status !== "current" || !(await ownerHasPlans(hash))) {
     reply.code(401).send({
       error: "This plan access token has no migration record. Rotate it first, then migrate with the old token."
     });
@@ -382,6 +396,9 @@ export async function buildApp() {
     bodyLimit: 256 * 1024,
     trustProxy: env.TRUST_PROXY
   });
+  // Compress JSON responses (GeoJSON trail collections compress ~85-90%). Brotli is
+  // negotiated when the client supports it; gzip is the fallback.
+  await app.register(compress, { encodings: ["br", "gzip"] });
   await app.register(cors, { origin: env.WEB_ORIGIN });
   await app.register(helmet, {
     contentSecurityPolicy: false,
@@ -619,9 +636,11 @@ export async function buildApp() {
     if (filters.data.query) {
       // Case-insensitive substring match with the same semantics as the previous
       // strpos(lower(name), lower($n)) > 0 filter, but written so the pg_trgm GIN
-      // index on lower(name) can serve it. Wildcards in user input are escaped so
-      // they match literally instead of acting as LIKE patterns.
-      const escapedQuery = filters.data.query.replace(/[\\%_]/g, "\\$&");
+      // index on lower(name) can serve it. LIKE is case-sensitive in Postgres, so
+      // the pattern must be lowercased to match the lowercased column; without this
+      // any term containing an uppercase letter matches nothing. Wildcards in user
+      // input are escaped so they match literally instead of acting as LIKE patterns.
+      const escapedQuery = filters.data.query.toLowerCase().replace(/[\\%_]/g, "\\$&");
       conditions.push(`lower(name) LIKE ${addValue(`%${escapedQuery}%`)} ESCAPE '\\'`);
     }
     if (filters.data.difficulty) {
